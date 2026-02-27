@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
 import math
 import random
@@ -86,13 +87,15 @@ class Trainer:
         self._lambda_neg = cfg.trainer.lambda_neg
         self._mu_suppress = cfg.trainer.mu_suppress
         self._all_node_ids: list[str] = []
-        self._embedding_cache: dict[str, np.ndarray] = {}
+        self._embedding_cache: collections.OrderedDict[str, np.ndarray] = collections.OrderedDict()
+        self._embedding_cache_max = 10_000
 
     def _refresh_node_ids(self) -> None:
         self._all_node_ids = self._db.get_all_node_ids()
 
     def _get_embedding(self, node_id: str) -> np.ndarray | None:
         if node_id in self._embedding_cache:
+            self._embedding_cache.move_to_end(node_id)
             return self._embedding_cache[node_id]
         row = self._db.get_node(node_id)
         if not row or not row.get("embedding"):
@@ -100,6 +103,8 @@ class Trainer:
         from .embedding import blob_to_ndarray
         vec = blob_to_ndarray(row["embedding"])
         self._embedding_cache[node_id] = vec
+        if len(self._embedding_cache) > self._embedding_cache_max:
+            self._embedding_cache.popitem(last=False)
         return vec
 
     def _stdp_strength(self, delta_t: float) -> float:

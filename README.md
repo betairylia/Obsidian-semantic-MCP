@@ -25,7 +25,7 @@ ollama pull nomic-embed-text
 ollama pull gemma3:4b
 ```
 
-Edit `config.yaml` to set your vault path and preferences, then start:
+Copy `config.template.yaml` to `config.yaml` and edit `config.yaml` to set your vault path and preferences, then start:
 
 ```bash
 KMP_DUPLICATE_LIB_OK=TRUE .venv313/bin/melode-kg config.yaml

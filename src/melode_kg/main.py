@@ -9,6 +9,7 @@ from pathlib import Path
 
 # Prevent OpenMP crash when torch and faiss-cpu are both loaded (macOS)
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 from .config import load_config
 from .db import Database
@@ -63,7 +64,7 @@ async def _async_main(cfg_path: str = "config.yaml") -> None:
     edge_cache.start()
 
     # ── 6. Ingestion pipeline ──────────────────────────────────────────────────
-    pipeline = IngestPipeline(cfg, db, index, embed_client)
+    pipeline = IngestPipeline(cfg, db, index, embed_client, edge_cache)
 
     # ── 7. Vault watcher ──────────────────────────────────────────────────────
     watcher = VaultWatcher(cfg, pipeline)
@@ -71,6 +72,7 @@ async def _async_main(cfg_path: str = "config.yaml") -> None:
 
     # Startup scan before starting live watcher
     await watcher.startup_scan()
+    index.save_if_dirty()  # Persist FAISS index after bulk startup ingestion
     watcher.start(loop)
 
     # ── 8. Retrieval engine ───────────────────────────────────────────────────
@@ -86,22 +88,41 @@ async def _async_main(cfg_path: str = "config.yaml") -> None:
     logger.info("MCP server ready")
 
     # ── Graceful shutdown ─────────────────────────────────────────────────────
-    def _shutdown(*_):
+    shutdown_event = asyncio.Event()
+
+    def _signal_handler(*_):
         logger.info("Shutdown signal received")
-        scheduler.stop()
-        watcher.stop()
-        edge_cache.stop()
-        weight_model.save_checkpoint()
-        index.save()
-        db.close()
-        sys.exit(0)
+        shutdown_event.set()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, _shutdown)
+        loop.add_signal_handler(sig, _signal_handler)
 
-    # Run MCP server (blocking)
-    await mcp.run_async()
+    # Run MCP server until shutdown signal
+    server_task = asyncio.create_task(mcp.run_streamable_http_async())
 
+    # Wait for either the server to finish or a shutdown signal
+    shutdown_waiter = asyncio.create_task(shutdown_event.wait())
+    done, pending = await asyncio.wait(
+        [server_task, shutdown_waiter],
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+
+    # Cancel remaining tasks
+    for task in pending:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    # Clean up resources
+    scheduler.stop()
+    watcher.stop()
+    edge_cache.stop()
+    weight_model.save_checkpoint()
+    index.save()
+    db.close()
+    logger.info("Shutdown complete")
 
 def main() -> None:
     cfg_path = sys.argv[1] if len(sys.argv) > 1 else "config.yaml"

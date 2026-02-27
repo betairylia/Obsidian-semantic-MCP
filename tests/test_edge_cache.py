@@ -35,3 +35,62 @@ def test_flush_calls_db(cache):
     cache.flush_to_db()
     cache._db.upsert_edge.assert_called()
     cache._db.commit.assert_called()
+
+
+def test_adjacency_index_consistency(cache):
+    """Adjacency index stays in sync with the canonical _cache."""
+    cache.set("a", "b", 0.5)
+    cache.set("a", "c", 0.8)
+    cache.set("b", "d", 0.3)
+
+    # get_all_neighbor_ids uses _adj
+    assert set(cache.get_all_neighbor_ids("a")) == {"b", "c"}
+    assert set(cache.get_all_neighbor_ids("b")) == {"a", "d"}
+    assert set(cache.get_all_neighbor_ids("d")) == {"b"}
+    assert cache.get_all_neighbor_ids("z") == []
+
+
+def test_adjacency_index_load_from_db():
+    """Adjacency index is populated correctly from DB load."""
+    db = MagicMock()
+    db.get_all_edges.return_value = [
+        {"source_id": "x", "target_id": "y", "weight": 0.9},
+        {"source_id": "x", "target_id": "z", "weight": 0.4},
+    ]
+    c = EdgeCache(db, flush_interval=9999)
+    c.load_from_db()
+
+    neighbors = c.get_neighbors("x", top_k=10)
+    assert len(neighbors) == 2
+    assert neighbors[0] == ("y", 0.9)
+    assert neighbors[1] == ("z", 0.4)
+
+    assert set(c.get_all_neighbor_ids("y")) == {"x"}
+
+
+def test_adjacency_index_update_weight(cache):
+    """Updating an edge weight is reflected in adjacency index."""
+    cache.set("a", "b", 0.5)
+    cache.set("a", "b", 0.9)  # update same edge
+
+    neighbors = cache.get_neighbors("a", top_k=10)
+    assert len(neighbors) == 1
+    assert neighbors[0] == ("b", 0.9)
+
+
+def test_adjacency_get_neighbors_performance(cache):
+    """get_neighbors on 10k edges should be fast (O(degree) not O(n))."""
+    # Insert 10k edges: node_0 -- node_i for i in 1..100, plus 9900 unrelated edges
+    for i in range(1, 101):
+        cache.set("node_0", f"node_{i}", round(i / 100, 4))
+    for i in range(101, 10001):
+        cache.set(f"other_{i}", f"other_{i+10000}", 0.1)
+
+    start = time.perf_counter()
+    for _ in range(1000):
+        result = cache.get_neighbors("node_0", top_k=10)
+    elapsed = time.perf_counter() - start
+
+    assert len(result) == 10
+    # 1000 lookups should complete well under 1 second with O(degree) index
+    assert elapsed < 1.0, f"get_neighbors took {elapsed:.3f}s for 1000 calls (too slow)"

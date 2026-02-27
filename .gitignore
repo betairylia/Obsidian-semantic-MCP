@@ -75,3 +75,4 @@ __pypackages__/
 # For testing outside of the box
 .test_cache
 
+config.yaml

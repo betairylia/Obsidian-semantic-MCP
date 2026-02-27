@@ -8,10 +8,11 @@ from typing import Any
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
-    doc_id      TEXT PRIMARY KEY,
-    file_path   TEXT NOT NULL,
-    file_mtime  REAL NOT NULL,
-    ingested_at REAL NOT NULL
+    doc_id       TEXT PRIMARY KEY,
+    file_path    TEXT NOT NULL,
+    file_mtime   REAL NOT NULL,
+    content_hash TEXT NOT NULL DEFAULT '',
+    ingested_at  REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS nodes (
@@ -66,6 +67,10 @@ class Database:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        # Migration: add content_hash column if missing (existing DBs)
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(documents)").fetchall()}
+        if "content_hash" not in cols:
+            self._conn.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
         self._conn.commit()
 
     @property
@@ -81,17 +86,18 @@ class Database:
 
     # ── Documents ────────────────────────────────────────────────────────────
 
-    def upsert_document(self, doc_id: str, file_path: str, file_mtime: float) -> None:
+    def upsert_document(self, doc_id: str, file_path: str, file_mtime: float, content_hash: str = "") -> None:
         self.conn.execute(
             """
-            INSERT INTO documents (doc_id, file_path, file_mtime, ingested_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO documents (doc_id, file_path, file_mtime, content_hash, ingested_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(doc_id) DO UPDATE SET
-                file_path   = excluded.file_path,
-                file_mtime  = excluded.file_mtime,
-                ingested_at = excluded.ingested_at
+                file_path    = excluded.file_path,
+                file_mtime   = excluded.file_mtime,
+                content_hash = excluded.content_hash,
+                ingested_at  = excluded.ingested_at
             """,
-            (doc_id, file_path, file_mtime, time.time()),
+            (doc_id, file_path, file_mtime, content_hash, time.time()),
         )
         self.conn.commit()
 
@@ -153,6 +159,17 @@ class Database:
         ).fetchone()
         return dict(row) if row else None
 
+    def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch multiple nodes in one query. Returns {node_id: row_dict}."""
+        if not node_ids:
+            return {}
+        placeholders = ",".join("?" * len(node_ids))
+        rows = self.conn.execute(
+            f"SELECT * FROM nodes WHERE node_id IN ({placeholders})",
+            node_ids,
+        ).fetchall()
+        return {r["node_id"]: dict(r) for r in rows}
+
     def get_nodes_by_doc(self, doc_id: str) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT * FROM nodes WHERE doc_id = ?", (doc_id,)
@@ -191,6 +208,38 @@ class Database:
         ids = [r[0] for r in rows]
         self.conn.execute("DELETE FROM nodes WHERE doc_id = ?", (doc_id,))
         return ids
+
+    def get_breadcrumb(self, node_id: str) -> str:
+        """Walk parent_id chain to build a breadcrumb like 'Document > Section > Subsection'."""
+        parts: list[str] = []
+        current_id: str | None = node_id
+        seen: set[str] = set()
+        while current_id and current_id not in seen:
+            seen.add(current_id)
+            node = self.get_node(current_id)
+            if not node:
+                break
+            desc = node.get("description") or node["content"]
+            label = desc.strip().split("\n")[0][:30]
+            parts.append(label)
+            current_id = node.get("parent_id")
+        parts.reverse()
+        return " > ".join(parts)
+
+    def get_child_count(self, parent_id: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE parent_id = ?", (parent_id,)
+        ).fetchone()
+        return row[0] if row else 0
+
+    def get_sibling_count(self, node_id: str) -> int:
+        node = self.get_node(node_id)
+        if not node or not node.get("parent_id"):
+            return 0
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE parent_id = ?", (node["parent_id"],)
+        ).fetchone()
+        return (row[0] - 1) if row else 0
 
     def get_all_node_ids(self) -> list[str]:
         rows = self.conn.execute("SELECT node_id FROM nodes").fetchall()

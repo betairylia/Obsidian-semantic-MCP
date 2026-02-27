@@ -10,6 +10,7 @@ import numpy as np
 from .chunker import Chunker, ChunkNode
 from .config import AppConfig
 from .db import Database
+from .edge_cache import EdgeCache
 from .embedding import EmbeddingClient, VectorIndex, ndarray_to_blob
 
 logger = logging.getLogger(__name__)
@@ -20,11 +21,12 @@ def _doc_id_from_path(file_path: str) -> str:
 
 
 class IngestPipeline:
-    def __init__(self, cfg: AppConfig, db: Database, index: VectorIndex, embed_client: EmbeddingClient):
+    def __init__(self, cfg: AppConfig, db: Database, index: VectorIndex, embed_client: EmbeddingClient, edge_cache: EdgeCache | None = None):
         self._cfg = cfg
         self._db = db
         self._index = index
         self._embed = embed_client
+        self._edge_cache = edge_cache
         self._chunker = Chunker(cfg)
 
     async def ingest_text(
@@ -33,13 +35,16 @@ class IngestPipeline:
         doc_id: str,
         file_path: str = "",
         file_mtime: float = 0.0,
+        content_hash: str = "",
     ) -> list[str]:
         """Ingest raw text. Returns list of node_ids created."""
         # Remove old nodes for this doc
         await self.delete_document(doc_id)
 
         # Register document
-        self._db.upsert_document(doc_id, file_path, file_mtime)
+        if not content_hash:
+            content_hash = hashlib.sha256(text.encode()).hexdigest()
+        self._db.upsert_document(doc_id, file_path, file_mtime, content_hash)
 
         # Chunk
         chunk_nodes = self._chunker.chunk_document(doc_id, text)
@@ -49,15 +54,21 @@ class IngestPipeline:
         leaf_nodes = [n for n in chunk_nodes if n.is_leaf]
         non_leaf_nodes = [n for n in chunk_nodes if not n.is_leaf]
 
-        # Embed leaves
+        # Embed leaves — single batch request
         leaf_embeddings: dict[str, np.ndarray] = {}
-        for node in leaf_nodes:
-            try:
-                vec = await self._embed.embed(node.content)
+        try:
+            vecs = await self._embed.embed_batch([n.content for n in leaf_nodes])
+            for node, vec in zip(leaf_nodes, vecs):
                 leaf_embeddings[node.node_id] = vec
-            except Exception as e:
-                logger.warning("Embedding failed for node %s: %s", node.node_id, e)
-                leaf_embeddings[node.node_id] = np.zeros(self._cfg.embedding.embed_dim, dtype=np.float32)
+        except Exception as e:
+            logger.warning("Batch embedding failed, falling back to individual: %s", e)
+            for node in leaf_nodes:
+                try:
+                    vec = await self._embed.embed(node.content)
+                    leaf_embeddings[node.node_id] = vec
+                except Exception as e2:
+                    logger.warning("Embedding failed for node %s: %s", node.node_id, e2)
+                    leaf_embeddings[node.node_id] = np.zeros(self._cfg.embedding.embed_dim, dtype=np.float32)
 
         # Generate descriptions for leaves
         leaf_descriptions: dict[str, str] = {}
@@ -96,8 +107,9 @@ class IngestPipeline:
             ]
             all_descriptions[node.node_id] = "; ".join(d for d in child_descs if d)[:500]
 
-        # Persist to DB
-        for node in chunk_nodes:
+        # Persist to DB — insert parents before children to satisfy FK constraint
+        # chunk_document returns [leaves..., intermediates..., root]; reversed = parents first
+        for node in reversed(chunk_nodes):
             self._db.insert_node(
                 node_id=node.node_id,
                 doc_id=node.doc_id,
@@ -121,7 +133,7 @@ class IngestPipeline:
             if node.node_id in all_embeddings
         ]
         self._index.add_batch(faiss_items)
-        self._index.save()
+        # Index is marked dirty; periodic save_if_dirty() or shutdown will persist
 
         return [n.node_id for n in chunk_nodes]
 
@@ -134,13 +146,18 @@ class IngestPipeline:
         doc_id = _doc_id_from_path(str(fp))
         mtime = fp.stat().st_mtime
         text = fp.read_text(encoding="utf-8", errors="replace")
-        return await self.ingest_text(text, doc_id, str(fp), mtime)
+        content_hash = hashlib.sha256(text.encode()).hexdigest()
+        return await self.ingest_text(text, doc_id, str(fp), mtime, content_hash)
 
     async def delete_document(self, doc_id: str) -> None:
         """Remove all nodes (and edges) for a document."""
         node_ids = self._db.delete_nodes_by_doc(doc_id)
         if node_ids:
             self._index.remove(node_ids)
+            # Purge stale edges from in-memory cache
+            if self._edge_cache:
+                for nid in node_ids:
+                    self._edge_cache.remove_node(nid)
             logger.info("Removed %d nodes for doc %s", len(node_ids), doc_id)
         self._db.delete_document(doc_id)
         self._db.commit()
@@ -157,4 +174,11 @@ class IngestPipeline:
             return True
         if not fp.exists():
             return False
-        return fp.stat().st_mtime > doc["file_mtime"]
+        # Fast path: mtime unchanged means no change
+        if fp.stat().st_mtime <= doc["file_mtime"]:
+            return False
+        # Mtime changed — check content hash to avoid re-embedding on touch
+        text = fp.read_text(encoding="utf-8", errors="replace")
+        content_hash = hashlib.sha256(text.encode()).hexdigest()
+        stored_hash = doc.get("content_hash", "")
+        return content_hash != stored_hash

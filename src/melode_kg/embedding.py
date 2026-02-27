@@ -14,8 +14,12 @@ from .config import AppConfig
 logger = logging.getLogger(__name__)
 
 
+_RETRY_ATTEMPTS = 3
+_RETRY_BACKOFFS = [1.0, 2.0, 4.0]
+
+
 class EmbeddingClient:
-    """Async Ollama embedding + description client."""
+    """Async Ollama embedding + description client with retry logic."""
 
     def __init__(self, cfg: AppConfig):
         self._base = cfg.embedding.ollama_url.rstrip("/")
@@ -24,12 +28,29 @@ class EmbeddingClient:
         self._dim = cfg.embedding.embed_dim
         self._client = httpx.AsyncClient(timeout=60.0)
 
+    async def _post_with_retry(self, url: str, json: dict) -> httpx.Response:
+        """POST with exponential backoff retry on transient errors."""
+        last_exc: Exception | None = None
+        for attempt in range(_RETRY_ATTEMPTS):
+            try:
+                resp = await self._client.post(url, json=json)
+                resp.raise_for_status()
+                return resp
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as e:
+                last_exc = e
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500:
+                    raise  # Don't retry client errors (4xx)
+                if attempt < _RETRY_ATTEMPTS - 1:
+                    delay = _RETRY_BACKOFFS[attempt]
+                    logger.warning("Ollama request failed (attempt %d/%d): %s — retrying in %.0fs", attempt + 1, _RETRY_ATTEMPTS, e, delay)
+                    await asyncio.sleep(delay)
+        raise last_exc  # type: ignore[misc]
+
     async def embed(self, text: str) -> np.ndarray:
-        resp = await self._client.post(
+        resp = await self._post_with_retry(
             f"{self._base}/api/embed",
             json={"model": self._embed_model, "input": text},
         )
-        resp.raise_for_status()
         data = resp.json()
         vec = np.array(data["embeddings"][0], dtype=np.float32)
         norm = np.linalg.norm(vec)
@@ -38,18 +59,34 @@ class EmbeddingClient:
         return vec
 
     async def embed_batch(self, texts: list[str]) -> list[np.ndarray]:
-        return await asyncio.gather(*[self.embed(t) for t in texts])
+        """Embed multiple texts in a single Ollama /api/embed request."""
+        if not texts:
+            return []
+        if len(texts) == 1:
+            return [await self.embed(texts[0])]
+        resp = await self._post_with_retry(
+            f"{self._base}/api/embed",
+            json={"model": self._embed_model, "input": texts},
+        )
+        data = resp.json()
+        results: list[np.ndarray] = []
+        for emb in data["embeddings"]:
+            vec = np.array(emb, dtype=np.float32)
+            norm = np.linalg.norm(vec)
+            if norm > 0:
+                vec = vec / norm
+            results.append(vec)
+        return results
 
     async def describe(self, text: str) -> str:
         prompt = (
             "Summarize the following text in exactly one concise sentence "
-            "suitable as a short advertisement:\n\n" + text[:4000]
+            "listing details and aspects of the text:\n\n" + text[:4000]
         )
-        resp = await self._client.post(
+        resp = await self._post_with_retry(
             f"{self._base}/api/generate",
             json={"model": self._gen_model, "prompt": prompt, "stream": False},
         )
-        resp.raise_for_status()
         return resp.json().get("response", "").strip()
 
     async def close(self) -> None:
@@ -75,6 +112,7 @@ class VectorIndex:
         self._str_to_int: dict[str, int] = {}
         self._int_to_str: dict[int, str] = {}
         self._next_id: int = 0
+        self._dirty: bool = False
 
     # ── ID helpers ───────────────────────────────────────────────────────────
 
@@ -93,6 +131,7 @@ class VectorIndex:
         v = vec.astype(np.float32).reshape(1, -1)
         ids = np.array([fid], dtype=np.int64)
         self._index.add_with_ids(v, ids)
+        self._dirty = True
 
     def add_batch(self, items: list[tuple[str, np.ndarray]]) -> None:
         if not items:
@@ -102,6 +141,7 @@ class VectorIndex:
             [self._get_or_alloc(nid) for nid, _ in items], dtype=np.int64
         )
         self._index.add_with_ids(vecs, ids)
+        self._dirty = True
 
     def remove(self, node_ids: list[str]) -> None:
         fids = [self._str_to_int[nid] for nid in node_ids if nid in self._str_to_int]
@@ -113,6 +153,7 @@ class VectorIndex:
             fid = self._str_to_int.pop(nid, None)
             if fid is not None:
                 self._int_to_str.pop(fid, None)
+        self._dirty = True
 
     def search(self, query: np.ndarray, k: int) -> list[tuple[str, float]]:
         if self._index.ntotal == 0:
@@ -143,6 +184,12 @@ class VectorIndex:
                 "next_id": self._next_id,
             })
         )
+        self._dirty = False
+
+    def save_if_dirty(self, path: str | None = None) -> None:
+        """Save only if the index has been modified since the last save."""
+        if self._dirty:
+            self.save(path)
 
     def load_or_create(self, path: str | None = None) -> None:
         import json, pathlib

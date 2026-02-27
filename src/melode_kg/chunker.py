@@ -249,8 +249,16 @@ class Chunker:
         return all_nodes
 
     def _build_summary_text(self, nodes: list[ChunkNode]) -> str:
-        lines = ["## Document Summary\n"]
+        lines = ["## Table of Contents\n"]
         for i, node in enumerate(nodes):
-            desc_placeholder = f"[chunk {i + 1}]"
-            lines.append(f"{i + 1}. {desc_placeholder} → node_id: {node.node_id}")
+            # Use heading title if available, otherwise first 50 chars of content
+            if node.heading_level and node.content:
+                # Extract heading line from content
+                first_line = node.content.split("\n", 1)[0].lstrip("# ").strip()
+                label = first_line[:80] if first_line else node.content[:50].strip()
+            else:
+                label = node.content[:50].replace("\n", " ").strip()
+                if len(node.content) > 50:
+                    label += "..."
+            lines.append(f"{i + 1}. {label}")
         return "\n".join(lines)
