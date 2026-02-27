@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS documents (
+    doc_id      TEXT PRIMARY KEY,
+    file_path   TEXT NOT NULL,
+    file_mtime  REAL NOT NULL,
+    ingested_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+    node_id       TEXT PRIMARY KEY,
+    doc_id        TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+    content       TEXT NOT NULL,
+    embedding     BLOB,
+    description   TEXT,
+    token_count   INTEGER NOT NULL DEFAULT 0,
+    created_at    REAL NOT NULL,
+    last_accessed REAL NOT NULL,
+    is_leaf       INTEGER NOT NULL DEFAULT 0,
+    is_root       INTEGER NOT NULL DEFAULT 0,
+    parent_id     TEXT REFERENCES nodes(node_id),
+    child_order   INTEGER,
+    heading_level INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS edges (
+    source_id  TEXT NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+    target_id  TEXT NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+    weight     REAL NOT NULL DEFAULT 0.0,
+    last_updated REAL NOT NULL,
+    PRIMARY KEY (source_id, target_id)
+);
+
+CREATE TABLE IF NOT EXISTS access_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL,
+    node_id     TEXT NOT NULL,
+    accessed_at REAL NOT NULL,
+    action_type TEXT NOT NULL CHECK(action_type IN ('jump', 'traverse'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_nodes_doc ON nodes(doc_id);
+CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id);
+CREATE INDEX IF NOT EXISTS idx_access_log_session ON access_log(session_id, accessed_at);
+CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
+CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
+"""
+
+
+class Database:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn: sqlite3.Connection | None = None
+
+    def connect(self) -> None:
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("Database not connected; call connect() first")
+        return self._conn
+
+    def close(self) -> None:
+        if self._conn:
+            self._conn.close()
+            self._conn = None
+
+    # ── Documents ────────────────────────────────────────────────────────────
+
+    def upsert_document(self, doc_id: str, file_path: str, file_mtime: float) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO documents (doc_id, file_path, file_mtime, ingested_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(doc_id) DO UPDATE SET
+                file_path   = excluded.file_path,
+                file_mtime  = excluded.file_mtime,
+                ingested_at = excluded.ingested_at
+            """,
+            (doc_id, file_path, file_mtime, time.time()),
+        )
+        self.conn.commit()
+
+    def get_document(self, doc_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM documents WHERE doc_id = ?", (doc_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_document_by_path(self, file_path: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM documents WHERE file_path = ?", (file_path,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_documents(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM documents").fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_document(self, doc_id: str) -> None:
+        self.conn.execute("DELETE FROM documents WHERE doc_id = ?", (doc_id,))
+        self.conn.commit()
+
+    # ── Nodes ────────────────────────────────────────────────────────────────
+
+    def insert_node(
+        self,
+        node_id: str,
+        doc_id: str,
+        content: str,
+        token_count: int,
+        is_leaf: bool,
+        is_root: bool,
+        description: str = "",
+        embedding: bytes | None = None,
+        parent_id: str | None = None,
+        child_order: int | None = None,
+        heading_level: int | None = None,
+    ) -> None:
+        now = time.time()
+        self.conn.execute(
+            """
+            INSERT OR REPLACE INTO nodes
+                (node_id, doc_id, content, embedding, description, token_count,
+                 created_at, last_accessed, is_leaf, is_root,
+                 parent_id, child_order, heading_level)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                node_id, doc_id, content, embedding, description, token_count,
+                now, now, int(is_leaf), int(is_root),
+                parent_id, child_order, heading_level,
+            ),
+        )
+
+    def get_node(self, node_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_nodes_by_doc(self, doc_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM nodes WHERE doc_id = ?", (doc_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_children(self, parent_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM nodes WHERE parent_id = ? ORDER BY child_order",
+            (parent_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def update_node_embedding(self, node_id: str, embedding: bytes) -> None:
+        self.conn.execute(
+            "UPDATE nodes SET embedding = ? WHERE node_id = ?",
+            (embedding, node_id),
+        )
+
+    def update_node_description(self, node_id: str, description: str) -> None:
+        self.conn.execute(
+            "UPDATE nodes SET description = ? WHERE node_id = ?",
+            (description, node_id),
+        )
+
+    def touch_node(self, node_id: str) -> None:
+        self.conn.execute(
+            "UPDATE nodes SET last_accessed = ? WHERE node_id = ?",
+            (time.time(), node_id),
+        )
+
+    def delete_nodes_by_doc(self, doc_id: str) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT node_id FROM nodes WHERE doc_id = ?", (doc_id,)
+        ).fetchall()
+        ids = [r[0] for r in rows]
+        self.conn.execute("DELETE FROM nodes WHERE doc_id = ?", (doc_id,))
+        return ids
+
+    def get_all_node_ids(self) -> list[str]:
+        rows = self.conn.execute("SELECT node_id FROM nodes").fetchall()
+        return [r[0] for r in rows]
+
+    def get_nodes_with_embeddings(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT node_id, embedding FROM nodes WHERE embedding IS NOT NULL"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ── Edges ────────────────────────────────────────────────────────────────
+
+    def upsert_edge(self, source_id: str, target_id: str, weight: float) -> None:
+        now = time.time()
+        self.conn.execute(
+            """
+            INSERT INTO edges (source_id, target_id, weight, last_updated)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(source_id, target_id) DO UPDATE SET
+                weight = excluded.weight,
+                last_updated = excluded.last_updated
+            """,
+            (source_id, target_id, weight, now),
+        )
+
+    def get_edges_for_node(self, node_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT source_id, target_id, weight FROM edges
+            WHERE source_id = ? OR target_id = ?
+            """,
+            (node_id, node_id),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_all_edges(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT source_id, target_id, weight FROM edges"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_edges_for_nodes(self, node_ids: list[str]) -> None:
+        if not node_ids:
+            return
+        placeholders = ",".join("?" * len(node_ids))
+        self.conn.execute(
+            f"DELETE FROM edges WHERE source_id IN ({placeholders}) OR target_id IN ({placeholders})",
+            node_ids + node_ids,
+        )
+
+    # ── Access Log ───────────────────────────────────────────────────────────
+
+    def log_access(
+        self,
+        session_id: str,
+        node_id: str,
+        action_type: str,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO access_log (session_id, node_id, accessed_at, action_type)
+            VALUES (?, ?, ?, ?)
+            """,
+            (session_id, node_id, time.time(), action_type),
+        )
+        self.conn.commit()
+
+    def get_accesses_after(self, after_id: int) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM access_log WHERE id > ? ORDER BY accessed_at",
+            (after_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_max_access_id(self) -> int:
+        row = self.conn.execute("SELECT MAX(id) FROM access_log").fetchone()
+        return row[0] or 0
+
+    def commit(self) -> None:
+        self.conn.commit()

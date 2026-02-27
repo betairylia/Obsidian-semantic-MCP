@@ -1,0 +1,77 @@
+# Runtime data (never commit)
+data/
+
+# Virtual environments
+.venv*/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.bin
+
+# Distributions and packaging.
+.Python
+env/
+venv/
+lib/
+include/
+bin/
+share/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Development or build related files
+.tox/
+.nox/
+.venv/
+build/
+dist/
+wheels/
+*.whl
+
+# Installer logs.
+pip-log.txt
+pip-delete-this-line.txt
+
+# Unit test and coverage output.
+htmlcov/
+.coverage
+.coverage.*
+.pytest_cache/
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/
+.inner-secrets.tempfiles/
+
+# IDEs and editors
+.project
+.vscode/
+.idea/
+
+# Environment variables
+.env
+.venv
+
+# Specific directories and files often created by Python tools
+*.mo
+*.pot
+*.log
+local_settings.py
+manage.py.lock
+.h5py_cache/
+
+# Sphinx documentation
+docs/_build/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# PEP 582; used by some tools and IDEs
+__pypackages__/
+
+# For testing outside of the box
+.test_cache
+

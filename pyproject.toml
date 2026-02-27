@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "melode-kg"
+version = "0.1.0"
+description = "Self-learning knowledge graph MCP server for agent memory"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.0.0",
+    "torch>=2.0",
+    "faiss-cpu>=1.7",
+    "httpx>=0.25",
+    "pydantic>=2.0",
+    "pyyaml>=6.0",
+    "tiktoken>=0.5",
+    "watchdog>=3.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio"]
+
+[project.scripts]
+melode-kg = "melode_kg.main:main"
+
+[tool.pytest.ini_options]
+# Run tests with: KMP_DUPLICATE_LIB_OK=TRUE pytest
+# (needed on macOS when torch + faiss-cpu share libomp)

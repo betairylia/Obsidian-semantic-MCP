@@ -1,0 +1,40 @@
+vault_path: "/Users/melode/obsidian-melode"
+data_dir: "data"
+
+chunk:
+  max_tokens: 2048
+  overlap_tokens: 256
+  tiktoken_model: "cl100k_base"
+
+embedding:
+  ollama_url: "http://localhost:11434"
+  embed_model: "nomic-embed-text"
+  generate_model: "gemma3:4b"
+  embed_dim: 768
+
+weight_model:
+  hidden1: 128
+  hidden2: 64
+  learning_rate: 0.001
+  checkpoint_every: 100
+
+edge_cache:
+  flush_interval_sec: 30
+
+trainer:
+  tau: 60.0
+  max_delta_t: 300.0
+  neg_samples: 5
+  lambda_neg: 0.5
+  mu_suppress: 0.3
+  train_interval_sec: 60
+
+retrieval:
+  faiss_candidates: 100
+  default_k: 10
+  fresh_halflife_hours: 24.0
+  fresh_boost_weight: 0.3
+
+watcher:
+  debounce_sec: 2.0
+  extensions: [".md"]
