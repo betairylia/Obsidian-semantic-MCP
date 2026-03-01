@@ -402,11 +402,10 @@ class Database:
     # ── Node Links ───────────────────────────────────────────────────────────
 
     def insert_node_link(self, source_id: str, target_id: str) -> None:
-        # Store canonical order for consistency
-        a, b = min(source_id, target_id), max(source_id, target_id)
+        # Store directed: source = node containing [[ref]], target = referenced node
         self.conn.execute(
             "INSERT OR IGNORE INTO node_links (source_id, target_id) VALUES (?, ?)",
-            (a, b),
+            (source_id, target_id),
         )
 
     def get_all_node_links(self) -> list[dict[str, Any]]:
@@ -425,12 +424,26 @@ class Database:
         return result
 
     def delete_node_links_for_nodes(self, node_ids: list[str]) -> None:
+        """Delete all links where any of node_ids is involved (either side)."""
         if not node_ids:
             return
         placeholders = ",".join("?" * len(node_ids))
         self.conn.execute(
             f"DELETE FROM node_links WHERE source_id IN ({placeholders}) OR target_id IN ({placeholders})",
             node_ids + node_ids,
+        )
+
+    def delete_outgoing_node_links(self, node_ids: list[str]) -> None:
+        """Delete only links where source_id (the referencing node) is in node_ids.
+
+        Preserves links from OTHER docs pointing TO these nodes.
+        """
+        if not node_ids:
+            return
+        placeholders = ",".join("?" * len(node_ids))
+        self.conn.execute(
+            f"DELETE FROM node_links WHERE source_id IN ({placeholders})",
+            node_ids,
         )
 
     # ── Document / Node helpers for reference resolution ─────────────────────

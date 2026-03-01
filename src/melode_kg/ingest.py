@@ -104,6 +104,14 @@ class IngestPipeline:
             self._persist_raw_references(node_refs)
             self._create_node_links(node_refs, resolved)
             self._db.commit()
+            # Immediately update edge_cache for live watcher (single-doc ingestion)
+            if self._edge_cache and resolved:
+                for nid, refs in node_refs.items():
+                    for ref_name, ref_heading in refs:
+                        key = (ref_name, ref_heading)
+                        if key in resolved:
+                            target_nid, _ = resolved[key]
+                            self._edge_cache.add_link(nid, target_nid)
 
         # Add to vector index
         vector_items = [
@@ -323,30 +331,31 @@ class IngestPipeline:
         node_refs: dict[str, set[tuple[str, str]]],
         resolved: dict[tuple[str, str], tuple[str, str]],
     ) -> None:
-        """Create node_links in DB and edge_cache for resolved references."""
+        """Create node_links in DB for resolved references.
+
+        source_id = referencing node, target_id = referenced node (directed).
+        The edge_cache is updated separately via load_links_from_db().
+        """
         for nid, refs in node_refs.items():
             for ref_name, ref_heading in refs:
                 key = (ref_name, ref_heading)
                 if key in resolved:
                     target_nid, _ = resolved[key]
                     self._db.insert_node_link(nid, target_nid)
-                    if self._edge_cache:
-                        self._edge_cache.add_link(nid, target_nid)
 
     def resolve_references_for_doc(self, doc_id: str) -> dict[tuple[str, str], tuple[str, str]]:
         """Resolve raw references for a document already persisted in DB.
 
         Returns the resolved mapping: {(ref_name, ref_heading): (target_node_id, target_name)}.
-        Also creates node_links in DB and updates edge_cache.
+        Also creates node_links in DB. The edge_cache is NOT updated here;
+        call edge_cache.load_links_from_db() after all docs are resolved.
         """
         doc_nodes = self._db.get_nodes_by_doc(doc_id)
         node_ids = [n["node_id"] for n in doc_nodes]
 
-        # Clean old links for these nodes
-        self._db.delete_node_links_for_nodes(node_ids)
-        if self._edge_cache:
-            for nid in node_ids:
-                self._edge_cache.remove_links_for_node(nid)
+        # Only clear OUTGOING links (this doc's references to other docs).
+        # Preserves links from other docs pointing TO this doc's nodes.
+        self._db.delete_outgoing_node_links(node_ids)
 
         # Get all raw references for this doc's nodes
         refs_by_node: dict[str, set[tuple[str, str]]] = {}
@@ -403,7 +412,11 @@ class IngestPipeline:
         return resolved
 
     def resolve_all_references(self) -> None:
-        """Resolve all raw references across all documents."""
+        """Resolve all raw references across all documents.
+
+        After resolving, call edge_cache.load_links_from_db() to reload
+        the link cache from the updated DB state.
+        """
         docs = self._db.list_documents()
         total_resolved = 0
         for doc in docs:

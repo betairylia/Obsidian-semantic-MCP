@@ -147,3 +147,75 @@ class TestDisplayContentUpdate:
         result = self._update_display(text, resolved)
         assert "[[A (11111111)]]" in result
         assert "[[B]]" in result  # B unresolved, unchanged
+
+
+class TestDirectedNodeLinks:
+    """Test that node_links are stored directed and reverse links are preserved."""
+
+    def test_directed_storage(self):
+        """insert_node_link stores directed (source=referencing, target=referenced)."""
+        import sqlite3
+        from src.melode_kg.db import Database
+        db = Database(":memory:")
+        db.connect()
+        # Create minimal document and nodes for FK constraints
+        db.upsert_document("d1", "a.md", 0.0)
+        db.upsert_document("d2", "b.md", 0.0)
+        db.insert_node("n1", "d1", "content", 5, True, True)
+        db.insert_node("n2", "d2", "content", 5, True, True)
+        db.commit()
+
+        # n1 references n2 — stored as (n1, n2), NOT canonical (min, max)
+        db.insert_node_link("n1", "n2")
+        db.commit()
+
+        links = db.get_all_node_links()
+        assert len(links) == 1
+        assert links[0]["source_id"] == "n1"
+        assert links[0]["target_id"] == "n2"
+
+    def test_outgoing_delete_preserves_reverse(self):
+        """delete_outgoing_node_links only removes links where node is source."""
+        from src.melode_kg.db import Database
+        db = Database(":memory:")
+        db.connect()
+        db.upsert_document("d1", "a.md", 0.0)
+        db.upsert_document("d2", "b.md", 0.0)
+        db.insert_node("n1", "d1", "content", 5, True, True)
+        db.insert_node("n2", "d2", "content", 5, True, True)
+        db.commit()
+
+        # n1 → n2 (A references B)
+        db.insert_node_link("n1", "n2")
+        # n2 → n1 (B also references A)
+        db.insert_node_link("n2", "n1")
+        db.commit()
+
+        # Re-resolve doc B (n2) — only delete n2's outgoing links
+        db.delete_outgoing_node_links(["n2"])
+        db.commit()
+
+        # n1 → n2 should still exist (A's link to B preserved)
+        links = db.get_all_node_links()
+        assert len(links) == 1
+        assert links[0]["source_id"] == "n1"
+        assert links[0]["target_id"] == "n2"
+
+    def test_get_node_links_for_node_both_directions(self):
+        """get_node_links_for_node returns neighbors from both directions."""
+        from src.melode_kg.db import Database
+        db = Database(":memory:")
+        db.connect()
+        db.upsert_document("d1", "a.md", 0.0)
+        db.upsert_document("d2", "b.md", 0.0)
+        db.insert_node("n1", "d1", "content", 5, True, True)
+        db.insert_node("n2", "d2", "content", 5, True, True)
+        db.commit()
+
+        # Only n1 → n2 (unidirectional reference)
+        db.insert_node_link("n1", "n2")
+        db.commit()
+
+        # Both nodes should see each other as linked
+        assert "n2" in db.get_node_links_for_node("n1")
+        assert "n1" in db.get_node_links_for_node("n2")
