@@ -98,22 +98,37 @@ class IngestPipeline:
             else:
                 all_embeddings[node.node_id] = np.zeros(self._cfg.embedding.embed_dim, dtype=np.float32)
 
-        # Generate descriptions for non-leaf nodes
+        # Generate content and descriptions for non-leaf nodes
+        # content = numbered list of children descriptions
+        # description = LLM-summarized from that content
         all_descriptions: dict[str, str] = dict(leaf_descriptions)
+        non_leaf_contents: dict[str, str] = {}
         for node in non_leaf_nodes:
             child_descs = [
                 all_descriptions.get(c.node_id, "")
                 for c in node.children
             ]
-            all_descriptions[node.node_id] = "; ".join(d for d in child_descs if d)[:500]
+            numbered = "\n".join(
+                f"{i+1}. {d}" for i, d in enumerate(child_descs) if d
+            )
+            non_leaf_contents[node.node_id] = numbered
+            # LLM-summarize the concatenated children descriptions
+            try:
+                desc = await self._embed.describe(numbered)
+                all_descriptions[node.node_id] = desc
+            except Exception as e:
+                logger.warning("Summary description failed for node %s: %s", node.node_id, e)
+                all_descriptions[node.node_id] = numbered[:200]
 
         # Persist to DB — insert parents before children to satisfy FK constraint
         # chunk_document returns [leaves..., intermediates..., root]; reversed = parents first
         for node in reversed(chunk_nodes):
+            # Non-leaf nodes use the numbered children descriptions as content
+            content = non_leaf_contents.get(node.node_id, node.content) if not node.is_leaf else node.content
             self._db.insert_node(
                 node_id=node.node_id,
                 doc_id=node.doc_id,
-                content=node.content,
+                content=content,
                 token_count=node.token_count,
                 is_leaf=node.is_leaf,
                 is_root=node.is_root,

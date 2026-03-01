@@ -128,10 +128,6 @@ class RetrievalEngine:
                 )
             )
 
-        # Log access for each returned result node
-        for ad in ads:
-            self._db.log_access(session_id, ad.node_id, "jump")
-
         return ads
 
     async def get_node_detail(
@@ -144,8 +140,8 @@ class RetrievalEngine:
         if not node:
             return {"error": f"Node {node_id} not found"}
 
-        # Log access
-        self._db.log_access(session_id, node_id, "traverse")
+        # Log access only on explicit view
+        self._db.log_access(session_id, node_id)
         self._db.touch_node(node_id)
 
         # Content (optionally truncated)

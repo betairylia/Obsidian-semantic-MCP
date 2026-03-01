@@ -50,18 +50,37 @@ def _split_on_headings(text: str) -> list[RawChunk]:
     if preamble:
         chunks.append(RawChunk(content=preamble))
 
+    pending_headings: list[str] = []  # empty headings to prepend to next section
     for i, m in enumerate(matches):
         heading_level = len(m.group(1))
         heading_title = m.group(2).strip()
         start = m.start()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         section_text = text[start:end].strip()
+        # Check if section is empty (heading line only, no body text)
+        body = section_text.split("\n", 1)[1].strip() if "\n" in section_text else ""
+        if not body:
+            # Accumulate empty heading to merge with next non-empty section
+            pending_headings.append(section_text)
+            continue
+        # Prepend any accumulated empty headings
+        if pending_headings:
+            section_text = "\n\n".join(pending_headings) + "\n\n" + section_text
+            pending_headings.clear()
         chunks.append(
             RawChunk(
                 content=section_text,
                 heading_level=heading_level,
                 heading_title=heading_title,
             )
+        )
+
+    # If trailing empty headings remain with no following section, append to last chunk
+    if pending_headings and chunks:
+        chunks[-1] = RawChunk(
+            content=chunks[-1].content + "\n\n" + "\n\n".join(pending_headings),
+            heading_level=chunks[-1].heading_level,
+            heading_title=chunks[-1].heading_title,
         )
 
     return chunks

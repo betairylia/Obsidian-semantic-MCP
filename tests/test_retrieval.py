@@ -69,7 +69,8 @@ class TestQuery:
         assert results[0].node_id == "node2"
 
     @pytest.mark.asyncio
-    async def test_logs_result_node_ids_not_query_string(self, engine, mock_index, mock_db):
+    async def test_query_does_not_log_access(self, engine, mock_index, mock_db):
+        """query() should not log access — only view_node does."""
         now = time.time()
         mock_index.search.return_value = [("node1", 0.9)]
         mock_db.get_nodes_batch.return_value = {
@@ -77,14 +78,7 @@ class TestQuery:
         }
 
         await engine.query("test query", k=5)
-
-        # Should log actual node_id, not "query:test query"
-        log_calls = mock_db.log_access.call_args_list
-        assert len(log_calls) == 1
-        _, node_id, action = log_calls[0][0]
-        assert node_id == "node1"
-        assert not node_id.startswith("query:")
-        assert action == "jump"
+        mock_db.log_access.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_empty_index_returns_empty(self, engine, mock_index, mock_db):
@@ -146,5 +140,5 @@ class TestGetNodeDetail:
         mock_edge_cache.get_neighbors.return_value = []
 
         await engine.get_node_detail("n1", session_id="sess1")
-        mock_db.log_access.assert_called_once_with("sess1", "n1", "traverse")
+        mock_db.log_access.assert_called_once_with("sess1", "n1")
         mock_db.touch_node.assert_called_once_with("n1")

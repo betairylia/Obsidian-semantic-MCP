@@ -29,11 +29,11 @@ async def query(
     k: int = 10,
     fresh: bool = False,
     session_id: str = "default",
-) -> list[dict]:
+) -> str:
     """Search the knowledge graph for chunks relevant to a topic.
 
-    Returns a ranked list of summaries with scores normalized to [0, 1].
-    Use view_node on interesting results to see full content.
+    Returns a ranked list of results. Use view_node on interesting node_ids
+    to see full content.
 
     Args:
         prompt: Natural-language search query or topic.
@@ -42,25 +42,17 @@ async def query(
         session_id: Session ID for navigation tracking (use a consistent ID per conversation).
 
     Returns:
-        List of {node_id, description, score, type, token_count, source}.
-        - type: "document", "section", or "chunk"
-        - token_count: approximate tokens in full content (check before calling view_node)
-        - source: originating file name, or "note" for user-added notes
+        Plain text lines: node_id: description | type, score, tokens, source
     """
     if _retrieval is None:
-        return [{"error": "Retrieval engine not initialized"}]
+        return "Error: Retrieval engine not initialized"
     ads = await _retrieval.query(prompt, k=k, fresh_boost=fresh, session_id=session_id)
-    return [
-        {
-            "node_id": a.node_id,
-            "description": a.description,
-            "score": a.score,
-            "type": a.type,
-            "token_count": a.token_count,
-            "source": a.source,
-        }
-        for a in ads
-    ]
+    if not ads:
+        return "No results found."
+    lines = ["Results [node_id: description | type, score, tokens, source]:"]
+    for a in ads:
+        lines.append(f"{a.node_id[:8]}: {a.description} | {a.type}, {a.score}, {a.token_count}t, {a.source}")
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -68,7 +60,7 @@ async def view_node(
     node_id: str,
     session_id: str = "default",
     max_content_tokens: int | None = None,
-) -> dict:
+) -> str:
     """Retrieve full content of a knowledge chunk plus links to related chunks.
 
     Use node_id from query results. Returns the chunk's text, its position
@@ -76,22 +68,37 @@ async def view_node(
     for further navigation.
 
     Args:
-        node_id: UUID of the node (from query results).
+        node_id: UUID of the node (from query results, first 8 chars is enough).
         session_id: Session ID for navigation tracking.
-        max_content_tokens: If set, truncate content to this many tokens (approximate). Useful for large documents.
+        max_content_tokens: If set, truncate content to this many tokens (approximate).
 
     Returns:
-        {node_id, type, content, description, token_count, source, breadcrumb,
-         parent_id, child_count, sibling_count, neighbors, children}.
-        - breadcrumb: section hierarchy path like "Document > Section > Subsection"
-        - neighbors: related chunks [{node_id, description, score, type}]
-        - children: sub-chunks [{node_id, description, type}]
+        Plain text with node content, metadata, and navigation links.
     """
     if _retrieval is None:
-        return {"error": "Retrieval engine not initialized"}
-    return await _retrieval.get_node_detail(
+        return "Error: Retrieval engine not initialized"
+    d = await _retrieval.get_node_detail(
         node_id, session_id=session_id, max_content_tokens=max_content_tokens
     )
+    if "error" in d:
+        return f"Error: {d['error']}"
+    lines = [
+        f"[{d['type']}] {d['breadcrumb']}",
+        f"Source: {d['source']} | {d['token_count']}t | {d.get('child_count', 0)} children, {d.get('sibling_count', 0)} siblings",
+        "",
+        d["content"],
+    ]
+    if d.get("neighbors"):
+        lines.append("")
+        lines.append("Neighbors [node_id: description | type, score]:")
+        for n in d["neighbors"]:
+            lines.append(f"  {n['node_id'][:8]}: {n['description']} | {n['type']}, {n['score']}")
+    if d.get("children"):
+        lines.append("")
+        lines.append("Children [node_id: description | type]:")
+        for c in d["children"]:
+            lines.append(f"  {c['node_id'][:8]}: {c['description']} | {c['type']}")
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -137,18 +144,20 @@ async def add_note(text: str, title: str = "") -> dict:
 
 
 @mcp.tool()
-async def get_file_path(node_id: str) -> dict:
+async def get_file_path(node_id: str) -> str:
     """Get the source file path for a node, for use with file-based tools.
 
     Useful for opening the original document in Obsidian or another editor.
 
     Args:
-        node_id: UUID of the node (from query or view_node results).
+        node_id: UUID of the node (from query or view_node results, first 8 chars is enough).
 
     Returns:
-        {node_id, file_path} — file_path is null if the node is from a note, not a file.
+        The file path, or a message if not found / from a note.
     """
     if _retrieval is None:
-        return {"error": "Retrieval engine not initialized"}
+        return "Error: Retrieval engine not initialized"
     path = await _retrieval.get_file_path(node_id)
-    return {"node_id": node_id, "file_path": path}
+    if path:
+        return path
+    return "No file path (note or not found)"

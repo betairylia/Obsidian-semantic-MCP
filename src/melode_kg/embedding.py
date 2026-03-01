@@ -47,12 +47,17 @@ class EmbeddingClient:
         raise last_exc  # type: ignore[misc]
 
     async def embed(self, text: str) -> np.ndarray:
+        if not text or not text.strip():
+            return np.zeros(self._dim, dtype=np.float32)
         resp = await self._post_with_retry(
             f"{self._base}/api/embed",
             json={"model": self._embed_model, "input": text},
         )
         data = resp.json()
-        vec = np.array(data["embeddings"][0], dtype=np.float32)
+        embeddings = data.get("embeddings") or []
+        if not embeddings:
+            raise ValueError(f"Ollama returned empty embeddings list (text length={len(text)})")
+        vec = np.array(embeddings[0], dtype=np.float32)
         norm = np.linalg.norm(vec)
         if norm > 0:
             vec = vec / norm
@@ -80,8 +85,8 @@ class EmbeddingClient:
 
     async def describe(self, text: str) -> str:
         prompt = (
-            "Summarize the following text in exactly one concise sentence "
-            "listing details and aspects of the text:\n\n" + text[:4000]
+            "Retell the following text in exactly one concise sentence of around 15 words "
+            "respects details and aspects of the text:\n\n" + text[:4000]
         )
         resp = await self._post_with_retry(
             f"{self._base}/api/generate",

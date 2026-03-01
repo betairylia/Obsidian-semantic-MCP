@@ -102,6 +102,8 @@ class EdgeCache:
                 self._dirty.discard(key)
 
     def flush_to_db(self) -> None:
+        import sqlite3
+
         with self._lock:
             dirty_snapshot = list(self._dirty)
             self._dirty.clear()
@@ -109,14 +111,27 @@ class EdgeCache:
         if not dirty_snapshot:
             return
 
+        flushed = 0
+        stale = 0
         for key in dirty_snapshot:
             with self._lock:
                 weight = self._cache.get(key)
-            if weight is not None:
+            if weight is None:
+                continue
+            try:
                 self._db.upsert_edge(key[0], key[1], weight)
+                flushed += 1
+            except sqlite3.IntegrityError:
+                # Node(s) were deleted between snapshot and flush; drop stale entry
+                with self._lock:
+                    self._cache.pop(key, None)
+                stale += 1
 
         self._db.commit()
-        logger.debug("Flushed %d dirty edges to DB", len(dirty_snapshot))
+        if stale:
+            logger.debug("Flushed %d edges to DB, dropped %d stale (node deleted)", flushed, stale)
+        else:
+            logger.debug("Flushed %d dirty edges to DB", flushed)
 
     def _flush_loop(self) -> None:
         while not self._stop_event.wait(timeout=self._flush_interval):

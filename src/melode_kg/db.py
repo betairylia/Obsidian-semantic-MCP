@@ -43,8 +43,7 @@ CREATE TABLE IF NOT EXISTS access_log (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id  TEXT NOT NULL,
     node_id     TEXT NOT NULL,
-    accessed_at REAL NOT NULL,
-    action_type TEXT NOT NULL CHECK(action_type IN ('jump', 'traverse'))
+    accessed_at REAL NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_nodes_doc ON nodes(doc_id);
@@ -71,6 +70,22 @@ class Database:
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(documents)").fetchall()}
         if "content_hash" not in cols:
             self._conn.execute("ALTER TABLE documents ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+        # Migration: drop action_type column from access_log (existing DBs)
+        al_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(access_log)").fetchall()}
+        if "action_type" in al_cols:
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS access_log_new (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id  TEXT NOT NULL,
+                    node_id     TEXT NOT NULL,
+                    accessed_at REAL NOT NULL
+                );
+                INSERT INTO access_log_new (id, session_id, node_id, accessed_at)
+                    SELECT id, session_id, node_id, accessed_at FROM access_log;
+                DROP TABLE access_log;
+                ALTER TABLE access_log_new RENAME TO access_log;
+                CREATE INDEX IF NOT EXISTS idx_access_log_session ON access_log(session_id, accessed_at);
+            """)
         self._conn.commit()
 
     @property
@@ -157,7 +172,16 @@ class Database:
         row = self.conn.execute(
             "SELECT * FROM nodes WHERE node_id = ?", (node_id,)
         ).fetchone()
-        return dict(row) if row else None
+        if row:
+            return dict(row)
+        # Support prefix lookup (e.g., first 8 chars of UUID)
+        if len(node_id) < 36:
+            row = self.conn.execute(
+                "SELECT * FROM nodes WHERE node_id LIKE ? LIMIT 1",
+                (node_id + "%",),
+            ).fetchone()
+            return dict(row) if row else None
+        return None
 
     def get_nodes_batch(self, node_ids: list[str]) -> dict[str, dict[str, Any]]:
         """Fetch multiple nodes in one query. Returns {node_id: row_dict}."""
@@ -297,14 +321,13 @@ class Database:
         self,
         session_id: str,
         node_id: str,
-        action_type: str,
     ) -> None:
         self.conn.execute(
             """
-            INSERT INTO access_log (session_id, node_id, accessed_at, action_type)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO access_log (session_id, node_id, accessed_at)
+            VALUES (?, ?, ?)
             """,
-            (session_id, node_id, time.time(), action_type),
+            (session_id, node_id, time.time()),
         )
         self.conn.commit()
 
