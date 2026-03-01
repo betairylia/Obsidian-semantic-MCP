@@ -204,7 +204,14 @@ class IngestPipeline:
         mtime = fp.stat().st_mtime
         text = fp.read_text(encoding="utf-8", errors="replace")
         content_hash = hashlib.sha256(text.encode()).hexdigest()
-        return await self.ingest_text(text, doc_id, str(fp), mtime, content_hash)
+        node_ids = await self.ingest_text(text, doc_id, str(fp), mtime, content_hash)
+
+        # Repair links FROM other docs pointing TO this file.
+        # Their node_links rows were CASCADE-deleted when old nodes were removed;
+        # re-create them pointing to the new node IDs.
+        self.resolve_incoming_references(str(fp))
+
+        return node_ids
 
     async def delete_document(self, doc_id: str) -> None:
         """remove all nodes (and edges) for a document."""
@@ -343,21 +350,16 @@ class IngestPipeline:
                     target_nid, _ = resolved[key]
                     self._db.insert_node_link(nid, target_nid)
 
-    def resolve_references_for_doc(self, doc_id: str) -> dict[tuple[str, str], tuple[str, str]]:
-        """Resolve raw references for a document already persisted in DB.
+    def _resolve_and_link_doc(self, doc_id: str) -> int:
+        """Resolve raw_references for one doc → create node_links + update display_content.
 
-        Returns the resolved mapping: {(ref_name, ref_heading): (target_node_id, target_name)}.
-        Also creates node_links in DB. The edge_cache is NOT updated here;
-        call edge_cache.load_links_from_db() after all docs are resolved.
+        Does NOT delete existing links — caller must handle cleanup.
+        Returns the number of links created.
         """
         doc_nodes = self._db.get_nodes_by_doc(doc_id)
         node_ids = [n["node_id"] for n in doc_nodes]
 
-        # Only clear OUTGOING links (this doc's references to other docs).
-        # Preserves links from other docs pointing TO this doc's nodes.
-        self._db.delete_outgoing_node_links(node_ids)
-
-        # Get all raw references for this doc's nodes
+        # Gather raw_references for this doc's nodes
         refs_by_node: dict[str, set[tuple[str, str]]] = {}
         for nid in node_ids:
             db_refs = self._db.get_raw_references_by_node(nid)
@@ -365,7 +367,7 @@ class IngestPipeline:
                 refs_by_node[nid] = {(r["ref_name"], r["ref_heading"]) for r in db_refs}
 
         if not refs_by_node:
-            return {}
+            return 0
 
         # Collect unique refs and resolve
         unique_refs: set[tuple[str, str]] = set()
@@ -373,57 +375,93 @@ class IngestPipeline:
             unique_refs.update(refs)
 
         resolved = self._resolve_unique_refs(unique_refs)
+        if not resolved:
+            return 0
 
         # Create node_links
         self._create_node_links(refs_by_node, resolved)
-        self._db.commit()
 
         # Update display_content in DB for leaf nodes
-        if resolved:
-            for node in doc_nodes:
-                if not node["is_leaf"]:
-                    continue
-                content = node["content"]
-                new_content = content
-                for m in _OBSIDIAN_REF_RE.finditer(content):
-                    ref_name = m.group(1).strip()
-                    ref_heading = (m.group(2) or "").strip()
-                    key = (ref_name, ref_heading)
-                    if key in resolved:
-                        target_nid, _ = resolved[key]
-                        short_id = target_nid[:8]
-                        original = m.group(0)
-                        if ref_heading and m.group(3):
-                            replacement = f"[[{ref_name}#{ref_heading} ({short_id})|{m.group(3)}]]"
-                        elif ref_heading:
-                            replacement = f"[[{ref_name}#{ref_heading} ({short_id})]]"
-                        elif m.group(3):
-                            replacement = f"[[{ref_name} ({short_id})|{m.group(3)}]]"
-                        else:
-                            replacement = f"[[{ref_name} ({short_id})]]"
-                        new_content = new_content.replace(original, replacement, 1)
-                if new_content != content:
-                    self._db.conn.execute(
-                        "UPDATE nodes SET content = ? WHERE node_id = ?",
-                        (new_content, node["node_id"]),
-                    )
-            self._db.commit()
+        for node in doc_nodes:
+            if not node["is_leaf"]:
+                continue
+            content = node["content"]
+            new_content = content
+            for m in _OBSIDIAN_REF_RE.finditer(content):
+                ref_name = m.group(1).strip()
+                ref_heading = (m.group(2) or "").strip()
+                key = (ref_name, ref_heading)
+                if key in resolved:
+                    target_nid, _ = resolved[key]
+                    short_id = target_nid[:8]
+                    original = m.group(0)
+                    if ref_heading and m.group(3):
+                        replacement = f"[[{ref_name}#{ref_heading} ({short_id})|{m.group(3)}]]"
+                    elif ref_heading:
+                        replacement = f"[[{ref_name}#{ref_heading} ({short_id})]]"
+                    elif m.group(3):
+                        replacement = f"[[{ref_name} ({short_id})|{m.group(3)}]]"
+                    else:
+                        replacement = f"[[{ref_name} ({short_id})]]"
+                    new_content = new_content.replace(original, replacement, 1)
+            if new_content != content:
+                self._db.conn.execute(
+                    "UPDATE nodes SET content = ? WHERE node_id = ?",
+                    (new_content, node["node_id"]),
+                )
 
-        return resolved
+        return sum(1 for nid, refs in refs_by_node.items()
+                   for r in refs if r in resolved)
 
     def resolve_all_references(self) -> None:
-        """Resolve all raw references across all documents.
+        """Rebuild ALL node_links from raw_references (clean-slate).
 
-        After resolving, call edge_cache.load_links_from_db() to reload
-        the link cache from the updated DB state.
+        raw_references are the source of truth; node_links are derived.
+        Called once at startup after all files are scanned.
+        After calling, use edge_cache.load_links_from_db() to reload cache.
         """
+        # One DELETE — wipe all derived links and rebuild
+        self._db.conn.execute("DELETE FROM node_links")
+        self._db.commit()
+
         docs = self._db.list_documents()
-        total_resolved = 0
+        total_links = 0
         for doc in docs:
-            resolved = self.resolve_references_for_doc(doc["doc_id"])
-            total_resolved += len(resolved)
-        if total_resolved:
-            logger.info("Resolved %d unique references across %d documents", total_resolved, len(docs))
+            total_links += self._resolve_and_link_doc(doc["doc_id"])
+        self._db.commit()
+        if total_links:
+            logger.info("Resolved %d reference links across %d documents",
+                        total_links, len(docs))
+
+    def resolve_incoming_references(self, file_path: str) -> None:
+        """After re-ingesting a file, repair links from OTHER docs that reference it.
+
+        When B.md is re-ingested its nodes get new IDs.  ON DELETE CASCADE
+        already removed the old node_links rows pointing to old B nodes.
+        This method finds every raw_reference whose ref_name matches B and
+        re-creates the node_link to the new B node.
+        """
+        stem = Path(file_path).stem  # "topic_B" from "/vault/topic_B.md"
+
+        incoming = self._db.get_raw_references_by_target(stem)
+        if not incoming:
+            return
+
+        # Resolve each incoming reference against current DB state
+        created = 0
+        for ref in incoming:
+            resolved = self._resolve_unique_refs(
+                {(ref["ref_name"], ref["ref_heading"])}
+            )
+            for key, (target_nid, _) in resolved.items():
+                self._db.insert_node_link(ref["node_id"], target_nid)
+                if self._edge_cache:
+                    self._edge_cache.add_link(ref["node_id"], target_nid)
+                created += 1
+
+        if created:
+            self._db.commit()
+            logger.info("Repaired %d incoming links to %s", created, stem)
 
     def file_needs_reingestion(self, file_path: str | Path) -> bool:
         fp = Path(file_path)

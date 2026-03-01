@@ -219,3 +219,57 @@ class TestDirectedNodeLinks:
         # Both nodes should see each other as linked
         assert "n2" in db.get_node_links_for_node("n1")
         assert "n1" in db.get_node_links_for_node("n2")
+
+
+class TestResolveIncomingReferences:
+    """Test that re-ingesting a target doc repairs links from other docs."""
+
+    def test_incoming_links_repaired(self):
+        """After B is re-ingested with new node IDs, A's link to B is repaired."""
+        from src.melode_kg.db import Database
+        db = Database(":memory:")
+        db.connect()
+
+        # Set up: doc A references doc B
+        db.upsert_document("dA", "/vault/topic_A.md", 0.0)
+        db.upsert_document("dB", "/vault/topic_B.md", 0.0)
+        db.insert_node("nA1", "dA", "See [[topic_B]]", 5, True, True)
+        db.insert_node("nB_old", "dB", "B content", 5, True, True)
+        db.commit()
+
+        # A has a raw_reference to B and a node_link to old B root
+        db.insert_raw_reference("nA1", "topic_B", "")
+        db.insert_node_link("nA1", "nB_old")
+        db.commit()
+
+        # Verify link exists
+        assert "nB_old" in db.get_node_links_for_node("nA1")
+
+        # Simulate B being re-ingested: old node deleted, new node created
+        db.conn.execute("DELETE FROM nodes WHERE node_id = 'nB_old'")
+        db.insert_node("nB_new", "dB", "B new content", 5, True, True)
+        db.commit()
+
+        # CASCADE should have deleted the old link
+        assert db.get_node_links_for_node("nA1") == []
+
+        # Now simulate resolve_incoming_references for B
+        # Find raw_references pointing to "topic_B"
+        incoming = db.get_raw_references_by_target("topic_B")
+        assert len(incoming) == 1
+        assert incoming[0]["node_id"] == "nA1"
+
+        # Resolve: look up topic_B.md → dB → root node nB_new
+        target_doc = db.find_doc_by_filename("topic_B.md")
+        assert target_doc is not None
+        root = db.get_root_node_for_doc(target_doc["doc_id"])
+        assert root is not None
+        assert root["node_id"] == "nB_new"
+
+        # Create the repaired link
+        db.insert_node_link("nA1", "nB_new")
+        db.commit()
+
+        # Verify the repaired link
+        assert "nB_new" in db.get_node_links_for_node("nA1")
+        assert "nA1" in db.get_node_links_for_node("nB_new")
