@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from .config import AppConfig
     from .db import Database
     from .edge_cache import EdgeCache
-    from .embedding import EmbeddingClient, blob_to_ndarray
+    from .embedding import VectorIndex
     from .weight_model import WeightModel
 
 logger = logging.getLogger(__name__)
@@ -76,11 +76,13 @@ class Trainer:
         db: "Database",
         edge_cache: "EdgeCache",
         weight_model: "WeightModel",
+        index: "VectorIndex",
     ):
         self._cfg = cfg
         self._db = db
         self._edge_cache = edge_cache
         self._model = weight_model
+        self._index = index
         self._collector = SignalCollector(db, cfg.trainer.max_delta_t)
         self._tau = cfg.trainer.tau
         self._neg_samples = cfg.trainer.neg_samples
@@ -97,11 +99,9 @@ class Trainer:
         if node_id in self._embedding_cache:
             self._embedding_cache.move_to_end(node_id)
             return self._embedding_cache[node_id]
-        row = self._db.get_node(node_id)
-        if not row or not row.get("embedding"):
+        vec = self._index.get_vector(node_id)
+        if vec is None:
             return None
-        from .embedding import blob_to_ndarray
-        vec = blob_to_ndarray(row["embedding"])
         self._embedding_cache[node_id] = vec
         if len(self._embedding_cache) > self._embedding_cache_max:
             self._embedding_cache.popitem(last=False)

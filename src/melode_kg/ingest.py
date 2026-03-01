@@ -12,7 +12,7 @@ from .chunker import Chunker, ChunkNode
 from .config import AppConfig
 from .db import Database
 from .edge_cache import EdgeCache
-from .embedding import EmbeddingClient, VectorIndex, ndarray_to_blob
+from .embedding import EmbeddingClient, VectorIndex
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +74,6 @@ class IngestPipeline:
                 is_leaf=node.is_leaf,
                 is_root=node.is_root,
                 description=descriptions.get(node.node_id, ""),
-                embedding=ndarray_to_blob(embeddings[node.node_id]),
                 parent_id=node.parent_id,
                 child_order=node.child_order,
                 heading_level=node.heading_level,
@@ -82,14 +81,13 @@ class IngestPipeline:
 
         self._db.commit()
 
-        # Add to FAISS
-        faiss_items = [
+        # Add to vector index
+        vector_items = [
             (node.node_id, embeddings[node.node_id])
             for node in all_nodes
             if node.node_id in embeddings
         ]
-        self._index.add_batch(faiss_items)
-        # Index is marked dirty; periodic save_if_dirty() or shutdown will persist
+        self._index.add_batch(vector_items)
 
         return [n.node_id for n in all_nodes]
 

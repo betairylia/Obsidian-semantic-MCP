@@ -5,6 +5,7 @@ chunk:
   max_tokens: 2048
   overlap_tokens: 256
   tiktoken_model: "cl100k_base"
+  summary_lines_per_node: 20
 
 embedding:
   ollama_url: "http://localhost:11434"
@@ -30,7 +31,7 @@ trainer:
   train_interval_sec: 60
 
 retrieval:
-  faiss_candidates: 100
+  vector_candidates: 100
   default_k: 10
   fresh_halflife_hours: 24.0
   fresh_boost_weight: 0.3

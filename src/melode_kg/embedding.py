@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import struct
 from typing import Any
 
-import faiss
 import httpx
 import numpy as np
+from pymilvus import MilvusClient, DataType, CollectionSchema, FieldSchema
 
 from .config import AppConfig
 
@@ -51,7 +50,7 @@ class EmbeddingClient:
             return np.zeros(self._dim, dtype=np.float32)
         resp = await self._post_with_retry(
             f"{self._base}/api/embed",
-            json={"model": self._embed_model, "input": text},
+            json={"model": self._embed_model, "input": text, "dimensions": self._dim},
         )
         data = resp.json()
         embeddings = data.get("embeddings") or []
@@ -71,7 +70,7 @@ class EmbeddingClient:
             return [await self.embed(texts[0])]
         resp = await self._post_with_retry(
             f"{self._base}/api/embed",
-            json={"model": self._embed_model, "input": texts},
+            json={"model": self._embed_model, "input": texts, "dimensions": self._dim},
         )
         data = resp.json()
         results: list[np.ndarray] = []
@@ -85,9 +84,9 @@ class EmbeddingClient:
 
     async def describe(self, text: str) -> str:
         prompt = (
-            "Generate a concise, descriptive title for the following text, writing or conversation:"
+            "Generate a concise, descriptive title for the following text, writing or conversation:\n ---TEXT START---\n"
             + text[:4000] + 
-            "\n\nGenerate a concise, descriptive title for above text, writing or conversation.\nRequirements:\n - Focus on the main topic or task\n - Use active, clear language\n - No quotes or special formatting\n - Keep the title in the text's original language, especially for names e.g., \"爱丽丝\", \"東雲絵名\", \"LLMs\"\n\nDO NOT output anything else, write your top recommended title only."
+            "\n ---TEXT END---\n\nGenerate a concise, descriptive title for above text, writing or conversation.\nRequirements:\n - Focus on the main topic or task\n - Use active, clear language\n - No quotes or special formatting\n - Keep the title in the text's original language, especially for names.\n - If the TEXT is empty, output \"Empty\".\n - If the TEXT contain very few characters, repeat the TEXT without special characters.\n\nDO NOT output anything else, write your top recommended title only."
         )
         resp = await self._post_with_retry(
             f"{self._base}/api/generate",
@@ -99,137 +98,102 @@ class EmbeddingClient:
         await self._client.aclose()
 
 
-def ndarray_to_blob(arr: np.ndarray) -> bytes:
-    return arr.astype(np.float32).tobytes()
-
-
-def blob_to_ndarray(blob: bytes) -> np.ndarray:
+def _blob_to_ndarray(blob: bytes) -> np.ndarray:
+    """Legacy helper for one-time migration from SQLite BLOB embeddings."""
     return np.frombuffer(blob, dtype=np.float32).copy()
 
 
+_COLLECTION = "node_embeddings"
+
+
 class VectorIndex:
-    """FAISS IndexIDMap wrapping IndexFlatIP (cosine via L2-normalized vecs)."""
+    """Milvus Lite vector index (cosine similarity, auto-persisted)."""
 
     def __init__(self, dim: int, path: str | None = None):
         self._dim = dim
         self._path = path
-        self._index = faiss.IndexIDMap(faiss.IndexFlatIP(dim))
-        # node_id <-> int64 ID mapping
-        self._str_to_int: dict[str, int] = {}
-        self._int_to_str: dict[int, str] = {}
-        self._next_id: int = 0
-        self._dirty: bool = False
+        self._client: MilvusClient | None = None
 
-    # ── ID helpers ───────────────────────────────────────────────────────────
-
-    def _get_or_alloc(self, node_id: str) -> int:
-        if node_id not in self._str_to_int:
-            fid = self._next_id
-            self._next_id += 1
-            self._str_to_int[node_id] = fid
-            self._int_to_str[fid] = node_id
-        return self._str_to_int[node_id]
-
-    # ── Public API ───────────────────────────────────────────────────────────
+    def load_or_create(self) -> None:
+        uri = self._path or "milvus_vectors.db"
+        self._client = MilvusClient(uri=uri)
+        if not self._client.has_collection(_COLLECTION):
+            schema = self._client.create_schema()
+            schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=128)
+            schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=self._dim)
+            index_params = self._client.prepare_index_params()
+            index_params.add_index(field_name="embedding", metric_type="COSINE", index_type="FLAT")
+            self._client.create_collection(
+                collection_name=_COLLECTION,
+                schema=schema,
+                index_params=index_params,
+            )
+            logger.info("Created Milvus collection %s (dim=%d)", _COLLECTION, self._dim)
+        else:
+            logger.info("Opened Milvus collection %s (%d vectors)", _COLLECTION, self.size)
 
     def add(self, node_id: str, vec: np.ndarray) -> None:
-        fid = self._get_or_alloc(node_id)
-        v = vec.astype(np.float32).reshape(1, -1)
-        ids = np.array([fid], dtype=np.int64)
-        self._index.add_with_ids(v, ids)
-        self._dirty = True
+        self._client.upsert(
+            collection_name=_COLLECTION,
+            data=[{"id": node_id, "embedding": vec.astype(np.float32).tolist()}],
+        )
 
     def add_batch(self, items: list[tuple[str, np.ndarray]]) -> None:
         if not items:
             return
-        vecs = np.stack([v.astype(np.float32) for _, v in items])
-        ids = np.array(
-            [self._get_or_alloc(nid) for nid, _ in items], dtype=np.int64
-        )
-        self._index.add_with_ids(vecs, ids)
-        self._dirty = True
+        data = [
+            {"id": nid, "embedding": vec.astype(np.float32).tolist()}
+            for nid, vec in items
+        ]
+        self._client.upsert(collection_name=_COLLECTION, data=data)
 
     def remove(self, node_ids: list[str]) -> None:
-        fids = [self._str_to_int[nid] for nid in node_ids if nid in self._str_to_int]
-        if not fids:
+        if not node_ids:
             return
-        id_selector = faiss.IDSelectorBatch(np.array(fids, dtype=np.int64))
-        self._index.remove_ids(id_selector)
-        for nid in node_ids:
-            fid = self._str_to_int.pop(nid, None)
-            if fid is not None:
-                self._int_to_str.pop(fid, None)
-        self._dirty = True
+        self._client.delete(
+            collection_name=_COLLECTION,
+            filter=f"id in {node_ids}",
+        )
 
     def search(self, query: np.ndarray, k: int) -> list[tuple[str, float]]:
-        if self._index.ntotal == 0:
+        if self.size == 0:
             return []
-        k = min(k, self._index.ntotal)
-        q = query.astype(np.float32).reshape(1, -1)
-        scores, ids = self._index.search(q, k)
-        results = []
-        for score, fid in zip(scores[0], ids[0]):
-            if fid == -1:
-                continue
-            nid = self._int_to_str.get(int(fid))
-            if nid:
-                results.append((nid, float(score)))
-        return results
-
-    def save(self, path: str | None = None) -> None:
-        p = path or self._path
-        if not p:
-            return
-        faiss.write_index(self._index, p)
-        # save mapping alongside index
-        import json, pathlib
-        meta_path = pathlib.Path(p).with_suffix(".meta.json")
-        meta_path.write_text(
-            json.dumps({
-                "str_to_int": self._str_to_int,
-                "next_id": self._next_id,
-            })
+        k = min(k, self.size)
+        results = self._client.search(
+            collection_name=_COLLECTION,
+            data=[query.astype(np.float32).tolist()],
+            limit=k,
+            output_fields=["id"],
         )
-        self._dirty = False
+        out: list[tuple[str, float]] = []
+        for hit in results[0]:
+            out.append((hit["id"], float(hit["distance"])))
+        return out
 
-    def save_if_dirty(self, path: str | None = None) -> None:
-        """Save only if the index has been modified since the last save."""
-        if self._dirty:
-            self.save(path)
+    def get_vector(self, node_id: str) -> np.ndarray | None:
+        rows = self._client.get(
+            collection_name=_COLLECTION,
+            ids=[node_id],
+            output_fields=["embedding"],
+        )
+        if not rows:
+            return None
+        return np.array(rows[0]["embedding"], dtype=np.float32)
 
-    def load_or_create(self, path: str | None = None) -> None:
-        import json, pathlib
-        p = path or self._path
-        if not p:
-            return
-        fp = pathlib.Path(p)
-        meta_path = fp.with_suffix(".meta.json")
-        if fp.exists() and meta_path.exists():
-            try:
-                self._index = faiss.read_index(str(fp))
-                meta = json.loads(meta_path.read_text())
-                self._str_to_int = {k: int(v) for k, v in meta["str_to_int"].items()}
-                self._int_to_str = {int(v): k for k, v in meta["str_to_int"].items()}
-                self._next_id = int(meta["next_id"])
-                logger.info("Loaded FAISS index from %s (%d vectors)", fp, self._index.ntotal)
-                return
-            except Exception as e:
-                logger.warning("Failed to load FAISS index (%s), rebuilding", e)
-        # start fresh
-        self._index = faiss.IndexIDMap(faiss.IndexFlatIP(self._dim))
+    def save(self) -> None:
+        """No-op: Milvus Lite auto-persists."""
 
-    def rebuild_from_db_rows(self, rows: list[dict]) -> None:
-        """Rows should have node_id + embedding (bytes)."""
-        from .embedding import blob_to_ndarray
-        items = []
-        for row in rows:
-            if row.get("embedding"):
-                vec = blob_to_ndarray(row["embedding"])
-                items.append((row["node_id"], vec))
-        if items:
-            self.add_batch(items)
-            logger.info("Rebuilt FAISS index with %d vectors", len(items))
+    def save_if_dirty(self) -> None:
+        """No-op: Milvus Lite auto-persists."""
+
+    def close(self) -> None:
+        if self._client:
+            self._client.close()
+            self._client = None
 
     @property
     def size(self) -> int:
-        return self._index.ntotal
+        if not self._client:
+            return 0
+        stats = self._client.get_collection_stats(_COLLECTION)
+        return int(stats["row_count"])

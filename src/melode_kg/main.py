@@ -2,14 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import signal
 import sys
 from pathlib import Path
-
-# Prevent OpenMP crash when torch and faiss-cpu are both loaded (macOS)
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 from .config import load_config
 from .db import Database
@@ -44,14 +39,27 @@ async def _async_main(cfg_path: str = "config.yaml") -> None:
     embed_client = EmbeddingClient(cfg)
 
     # ── 3. Vector index ───────────────────────────────────────────────────────
-    index = VectorIndex(dim=cfg.embedding.embed_dim, path=str(cfg.faiss_path))
+    index = VectorIndex(dim=cfg.embedding.embed_dim, path=str(cfg.milvus_path))
     index.load_or_create()
-    if index.size == 0:
-        # Rebuild from DB if index is empty but DB has embeddings
-        rows = db.get_nodes_with_embeddings()
+    # One-time migration: FAISS → Milvus
+    if index.size == 0 and db._has_legacy_embeddings:
+        from .embedding import _blob_to_ndarray
+        rows = db.get_legacy_embeddings()
         if rows:
-            logger.info("Rebuilding FAISS index from %d DB nodes", len(rows))
-            index.rebuild_from_db_rows(rows)
+            logger.info("Migrating %d embeddings from SQLite to Milvus", len(rows))
+            items = [
+                (r["node_id"], _blob_to_ndarray(r["embedding"]))
+                for r in rows if r["embedding"]
+            ]
+            if items:
+                index.add_batch(items)
+            db.drop_embedding_column()
+            # Clean up old FAISS files
+            for suffix in ("faiss.index", "faiss.index.meta.json"):
+                old_file = Path(cfg.data_dir) / suffix
+                if old_file.exists():
+                    old_file.unlink()
+                    logger.info("Removed old %s", old_file)
 
     # ── 4. Weight model ───────────────────────────────────────────────────────
     weight_model = WeightModel(cfg)
@@ -72,14 +80,13 @@ async def _async_main(cfg_path: str = "config.yaml") -> None:
 
     # Startup scan before starting live watcher
     await watcher.startup_scan()
-    index.save_if_dirty()  # Persist FAISS index after bulk startup ingestion
     watcher.start(loop)
 
     # ── 8. Retrieval engine ───────────────────────────────────────────────────
     retrieval = RetrievalEngine(cfg, db, index, embed_client, edge_cache)
 
     # ── 9. Trainer + scheduler ────────────────────────────────────────────────
-    trainer = Trainer(cfg, db, edge_cache, weight_model)
+    trainer = Trainer(cfg, db, edge_cache, weight_model, index)
     scheduler = BackgroundScheduler(trainer, cfg)
     scheduler.start()
 
@@ -120,7 +127,7 @@ async def _async_main(cfg_path: str = "config.yaml") -> None:
     watcher.stop()
     edge_cache.stop()
     weight_model.save_checkpoint()
-    index.save()
+    index.close()
     db.close()
     logger.info("Shutdown complete")
 

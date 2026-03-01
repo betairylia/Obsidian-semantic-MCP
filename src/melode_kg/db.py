@@ -19,7 +19,6 @@ CREATE TABLE IF NOT EXISTS nodes (
     node_id       TEXT PRIMARY KEY,
     doc_id        TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
     content       TEXT NOT NULL,
-    embedding     BLOB,
     description   TEXT,
     token_count   INTEGER NOT NULL DEFAULT 0,
     created_at    REAL NOT NULL,
@@ -86,6 +85,9 @@ class Database:
                 ALTER TABLE access_log_new RENAME TO access_log;
                 CREATE INDEX IF NOT EXISTS idx_access_log_session ON access_log(session_id, accessed_at);
             """)
+        # Migration: detect legacy embedding column (FAISS → Milvus migration)
+        node_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()}
+        self._has_legacy_embeddings = "embedding" in node_cols
         self._conn.commit()
 
     @property
@@ -147,7 +149,6 @@ class Database:
         is_leaf: bool,
         is_root: bool,
         description: str = "",
-        embedding: bytes | None = None,
         parent_id: str | None = None,
         child_order: int | None = None,
         heading_level: int | None = None,
@@ -156,13 +157,13 @@ class Database:
         self.conn.execute(
             """
             INSERT OR REPLACE INTO nodes
-                (node_id, doc_id, content, embedding, description, token_count,
+                (node_id, doc_id, content, description, token_count,
                  created_at, last_accessed, is_leaf, is_root,
                  parent_id, child_order, heading_level)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                node_id, doc_id, content, embedding, description, token_count,
+                node_id, doc_id, content, description, token_count,
                 now, now, int(is_leaf), int(is_root),
                 parent_id, child_order, heading_level,
             ),
@@ -206,12 +207,6 @@ class Database:
             (parent_id,),
         ).fetchall()
         return [dict(r) for r in rows]
-
-    def update_node_embedding(self, node_id: str, embedding: bytes) -> None:
-        self.conn.execute(
-            "UPDATE nodes SET embedding = ? WHERE node_id = ?",
-            (embedding, node_id),
-        )
 
     def update_node_description(self, node_id: str, description: str) -> None:
         self.conn.execute(
@@ -269,11 +264,24 @@ class Database:
         rows = self.conn.execute("SELECT node_id FROM nodes").fetchall()
         return [r[0] for r in rows]
 
-    def get_nodes_with_embeddings(self) -> list[dict[str, Any]]:
+    # ── Legacy migration helpers (FAISS → Milvus) ─────────────────────────
+
+    def get_legacy_embeddings(self) -> list[dict[str, Any]]:
+        """Read old BLOB embeddings for one-time migration to Milvus."""
+        if not self._has_legacy_embeddings:
+            return []
         rows = self.conn.execute(
             "SELECT node_id, embedding FROM nodes WHERE embedding IS NOT NULL"
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def drop_embedding_column(self) -> None:
+        """Drop the legacy embedding BLOB column after migration."""
+        if not self._has_legacy_embeddings:
+            return
+        self.conn.execute("ALTER TABLE nodes DROP COLUMN embedding")
+        self.conn.commit()
+        self._has_legacy_embeddings = False
 
     # ── Edges ────────────────────────────────────────────────────────────────
 

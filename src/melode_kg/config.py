@@ -41,7 +41,7 @@ class TrainerConfig(BaseModel):
 
 
 class RetrievalConfig(BaseModel):
-    faiss_candidates: int = 100
+    vector_candidates: int = 100
     default_k: int = 10
     fresh_halflife_hours: float = 24.0
     fresh_boost_weight: float = 0.3
@@ -69,8 +69,8 @@ class AppConfig(BaseModel):
         return Path(self.data_dir) / "kg.db"
 
     @property
-    def faiss_path(self) -> Path:
-        return Path(self.data_dir) / "faiss.index"
+    def milvus_path(self) -> Path:
+        return Path(self.data_dir) / "milvus_vectors.db"
 
     @property
     def checkpoint_path(self) -> Path:

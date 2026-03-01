@@ -65,7 +65,7 @@ class RetrievalEngine:
         q_vec = await self._embed.embed(prompt)
 
         # 2. FAISS search → 3k candidates
-        candidates = self._index.search(q_vec, k=self._rcfg.faiss_candidates)
+        candidates = self._index.search(q_vec, k=self._rcfg.vector_candidates)
         candidate_set: dict[str, float] = {nid: score for nid, score in candidates}
 
         # 3. Expand via edge cache neighbors
