@@ -12,26 +12,25 @@ def cfg():
 
 
 def test_short_doc_is_leaf_and_root(cfg):
+    # chunk_document now returns only leaves; is_root is set by the ingest pipeline
     chunker = Chunker(cfg)
     nodes = chunker.chunk_document("doc1", "Short document.")
     assert len(nodes) == 1
     assert nodes[0].is_leaf
-    assert nodes[0].is_root
+    assert not nodes[0].is_root  # hierarchy/root assignment done by ingest
     assert nodes[0].doc_id == "doc1"
 
 
-def test_long_doc_creates_hierarchy(cfg):
-    # Generate text clearly exceeding max_tokens
+def test_long_doc_returns_only_leaves(cfg):
+    # chunk_document returns a flat list of leaf nodes; no hierarchy built here
     text = "\n\n".join(
         [f"# Section {i}\n" + ("word " * 50) for i in range(5)]
     )
     chunker = Chunker(cfg)
     nodes = chunker.chunk_document("doc2", text)
     assert len(nodes) > 1
-    roots = [n for n in nodes if n.is_root]
-    leaves = [n for n in nodes if n.is_leaf]
-    assert len(roots) == 1
-    assert len(leaves) >= 1
+    assert all(n.is_leaf for n in nodes)
+    assert not any(n.is_root for n in nodes)
 
 
 def test_heading_split():

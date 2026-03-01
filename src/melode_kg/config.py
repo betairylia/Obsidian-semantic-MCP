@@ -10,6 +10,7 @@ class ChunkConfig(BaseModel):
     max_tokens: int = 1024
     overlap_tokens: int = 64
     tiktoken_model: str = "cl100k_base"
+    summary_lines_per_node: int = 20
 
 
 class EmbeddingConfig(BaseModel):

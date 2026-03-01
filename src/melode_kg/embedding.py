@@ -85,12 +85,13 @@ class EmbeddingClient:
 
     async def describe(self, text: str) -> str:
         prompt = (
-            "Retell the following text in exactly one concise sentence of around 15 words "
-            "respects details and aspects of the text:\n\n" + text[:4000]
+            "Generate a concise, descriptive title for the following text, writing or conversation:"
+            + text[:4000] + 
+            "\n\nGenerate a concise, descriptive title for above text, writing or conversation.\nRequirements:\n - Focus on the main topic or task\n - Use active, clear language\n - No quotes or special formatting\n - Keep the title in the text's original language, especially for names e.g., \"爱丽丝\", \"東雲絵名\", \"LLMs\"\n\nDO NOT output anything else, write your top recommended title only."
         )
         resp = await self._post_with_retry(
             f"{self._base}/api/generate",
-            json={"model": self._gen_model, "prompt": prompt, "stream": False},
+            json={"model": self._gen_model, "prompt": prompt, "stream": False, "think": False},
         )
         return resp.json().get("response", "").strip()
 

@@ -21,6 +21,7 @@ class ChunkNode:
     node_id: str
     doc_id: str
     content: str
+    display_content: str
     token_count: int
     is_leaf: bool
     is_root: bool
@@ -146,26 +147,27 @@ class Chunker:
     def __init__(self, cfg: AppConfig):
         self._max_tokens = cfg.chunk.max_tokens
         self._overlap = cfg.chunk.overlap_tokens
+        self._summary_lines_per_node = cfg.chunk.summary_lines_per_node
         self._enc = tiktoken.get_encoding(cfg.chunk.tiktoken_model)
 
-    def chunk_document(self, doc_id: str, text: str) -> list[ChunkNode]:
+    def chunk_document(self, doc_id: str, text: str, is_leaf: bool = True) -> list[ChunkNode]:
         """
-        Returns a flat list of ChunkNodes (with parent_id set).
-        The root node is the one with is_root=True.
+        Returns a flat list of ChunkNodes.
+        Hierarchy building is handled by the ingest pipeline.
         """
         total_tokens = _count_tokens(text, self._enc)
 
         if total_tokens <= self._max_tokens:
-            # Single node: both leaf and root
             nid = str(uuid.uuid4())
             return [
                 ChunkNode(
                     node_id=nid,
                     doc_id=doc_id,
                     content=text,
+                    display_content=text,
                     token_count=total_tokens,
-                    is_leaf=True,
-                    is_root=True,
+                    is_leaf=is_leaf,
+                    is_root=False,
                 )
             ]
 
@@ -182,8 +184,9 @@ class Chunker:
                         node_id=nid,
                         doc_id=doc_id,
                         content=section.content,
+                        display_content=section.content,
                         token_count=section_tokens,
-                        is_leaf=True,
+                        is_leaf=is_leaf,
                         is_root=False,
                         heading_level=section.heading_level,
                     )
@@ -201,83 +204,49 @@ class Chunker:
                             node_id=nid,
                             doc_id=doc_id,
                             content=sub_text,
+                            display_content=sub_text,
                             token_count=_count_tokens(sub_text, self._enc),
-                            is_leaf=True,
+                            is_leaf=is_leaf,
                             is_root=False,
                             heading_level=section.heading_level,
                         )
                     )
 
-        # Build hierarchy: create summary nodes until root fits in max_tokens
-        all_nodes: list[ChunkNode] = list(leaf_nodes)
-        current_level = leaf_nodes
+        return leaf_nodes
+    
+    def chunk_summaries(self, doc_id: str, display_text: str, text: str, children: list[ChunkNode]) -> list[ChunkNode]:
 
-        while len(current_level) > 1:
-            summary_text = self._build_summary_text(current_level)
-            summary_tokens = _count_tokens(summary_text, self._enc)
+        lines = text.split('\n')
+        display_lines = display_text.split('\n')
 
-            if summary_tokens <= self._max_tokens:
-                # This is the root
-                root_nid = str(uuid.uuid4())
-                root = ChunkNode(
-                    node_id=root_nid,
+        if len(lines) != len(display_lines):
+            raise ValueError(
+                f"chunk_summaries: text has {len(lines)} lines but display_text has "
+                f"{len(display_lines)} lines — they must match"
+            )
+
+        total_lines = len(lines)
+        nodes: list[ChunkNode] = []
+
+        lines_per_node = self._summary_lines_per_node
+        for lineID in range(0, total_lines, lines_per_node):
+            nid = str(uuid.uuid4())
+            content = '\n'.join(lines[lineID:lineID+lines_per_node])
+            display_content = '\n'.join(display_lines[lineID:lineID+lines_per_node])
+            nodes.append(
+                ChunkNode(
+                    node_id=nid,
                     doc_id=doc_id,
-                    content=summary_text,
-                    token_count=summary_tokens,
+                    content=content,
+                    display_content=display_content,
+                    token_count=self.count_tokens(display_content),
                     is_leaf=False,
-                    is_root=True,
-                    children=current_level,
+                    is_root=False,
+                    children=children[lineID:lineID+lines_per_node]
                 )
-                for i, child in enumerate(current_level):
-                    child.parent_id = root_nid
-                    child.child_order = i
-                all_nodes.append(root)
-                break
-            else:
-                # Summary too long — chunk the summary nodes into groups
-                group_size = max(2, self._max_tokens // 100)  # heuristic
-                groups = [
-                    current_level[i : i + group_size]
-                    for i in range(0, len(current_level), group_size)
-                ]
-                new_level: list[ChunkNode] = []
-                for group in groups:
-                    group_summary = self._build_summary_text(group)
-                    group_tokens = _count_tokens(group_summary, self._enc)
-                    gnid = str(uuid.uuid4())
-                    gnode = ChunkNode(
-                        node_id=gnid,
-                        doc_id=doc_id,
-                        content=group_summary,
-                        token_count=group_tokens,
-                        is_leaf=False,
-                        is_root=False,
-                        children=group,
-                    )
-                    for i, child in enumerate(group):
-                        child.parent_id = gnid
-                        child.child_order = i
-                    all_nodes.append(gnode)
-                    new_level.append(gnode)
-                current_level = new_level
-        else:
-            # Only one node left at this level — it becomes root
-            if current_level:
-                current_level[0].is_root = True
+            )
+        
+        return nodes
 
-        return all_nodes
-
-    def _build_summary_text(self, nodes: list[ChunkNode]) -> str:
-        lines = ["## Table of Contents\n"]
-        for i, node in enumerate(nodes):
-            # Use heading title if available, otherwise first 50 chars of content
-            if node.heading_level and node.content:
-                # Extract heading line from content
-                first_line = node.content.split("\n", 1)[0].lstrip("# ").strip()
-                label = first_line[:80] if first_line else node.content[:50].strip()
-            else:
-                label = node.content[:50].replace("\n", " ").strip()
-                if len(node.content) > 50:
-                    label += "..."
-            lines.append(f"{i + 1}. {label}")
-        return "\n".join(lines)
+    def count_tokens(self, text: str) -> int:
+        return _count_tokens(text, self._enc)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -46,94 +47,34 @@ class IngestPipeline:
             content_hash = hashlib.sha256(text.encode()).hexdigest()
         self._db.upsert_document(doc_id, file_path, file_mtime, content_hash)
 
-        # Chunk
-        chunk_nodes = self._chunker.chunk_document(doc_id, text)
-        logger.info("Chunked doc %s into %d nodes", doc_id, len(chunk_nodes))
+        # Build summary hierarchy recursively
+        all_nodes: list[ChunkNode] = []
+        embeddings: dict[str, np.ndarray] = {}
+        descriptions: dict[str, str] = {}
 
-        # Embed leaf nodes first (non-leaf embeddings = avg of children)
-        leaf_nodes = [n for n in chunk_nodes if n.is_leaf]
-        non_leaf_nodes = [n for n in chunk_nodes if not n.is_leaf]
+        root = await self._internal_ingest_text(
+            doc_id = doc_id,
+            display_text = text,
+            text = text,
+            unsplitted_immediate_children = [],
+            nodes = all_nodes,
+            embeddings = embeddings,
+            descriptions = descriptions,
+            is_leaf = True
+        )
+        root.is_root = True
 
-        # Embed leaves — single batch request
-        leaf_embeddings: dict[str, np.ndarray] = {}
-        try:
-            vecs = await self._embed.embed_batch([n.content for n in leaf_nodes])
-            for node, vec in zip(leaf_nodes, vecs):
-                leaf_embeddings[node.node_id] = vec
-        except Exception as e:
-            logger.warning("Batch embedding failed, falling back to individual: %s", e)
-            for node in leaf_nodes:
-                try:
-                    vec = await self._embed.embed(node.content)
-                    leaf_embeddings[node.node_id] = vec
-                except Exception as e2:
-                    logger.warning("Embedding failed for node %s: %s", node.node_id, e2)
-                    leaf_embeddings[node.node_id] = np.zeros(self._cfg.embedding.embed_dim, dtype=np.float32)
-
-        # Generate descriptions for leaves
-        leaf_descriptions: dict[str, str] = {}
-        for node in leaf_nodes:
-            try:
-                desc = await self._embed.describe(node.content)
-                leaf_descriptions[node.node_id] = desc
-            except Exception as e:
-                logger.warning("Description failed for node %s: %s", node.node_id, e)
-                leaf_descriptions[node.node_id] = node.content[:200]
-
-        # Compute non-leaf embeddings (avg of children recursively)
-        all_embeddings: dict[str, np.ndarray] = dict(leaf_embeddings)
-        # Process non-leaf nodes in order (children before parents)
-        for node in non_leaf_nodes:
-            child_vecs = [
-                all_embeddings[c.node_id]
-                for c in node.children
-                if c.node_id in all_embeddings
-            ]
-            if child_vecs:
-                avg = np.mean(child_vecs, axis=0).astype(np.float32)
-                norm = np.linalg.norm(avg)
-                if norm > 0:
-                    avg = avg / norm
-                all_embeddings[node.node_id] = avg
-            else:
-                all_embeddings[node.node_id] = np.zeros(self._cfg.embedding.embed_dim, dtype=np.float32)
-
-        # Generate content and descriptions for non-leaf nodes
-        # content = numbered list of children descriptions
-        # description = LLM-summarized from that content
-        all_descriptions: dict[str, str] = dict(leaf_descriptions)
-        non_leaf_contents: dict[str, str] = {}
-        for node in non_leaf_nodes:
-            child_descs = [
-                all_descriptions.get(c.node_id, "")
-                for c in node.children
-            ]
-            numbered = "\n".join(
-                f"{i+1}. {d}" for i, d in enumerate(child_descs) if d
-            )
-            non_leaf_contents[node.node_id] = numbered
-            # LLM-summarize the concatenated children descriptions
-            try:
-                desc = await self._embed.describe(numbered)
-                all_descriptions[node.node_id] = desc
-            except Exception as e:
-                logger.warning("Summary description failed for node %s: %s", node.node_id, e)
-                all_descriptions[node.node_id] = numbered[:200]
-
-        # Persist to DB — insert parents before children to satisfy FK constraint
-        # chunk_document returns [leaves..., intermediates..., root]; reversed = parents first
-        for node in reversed(chunk_nodes):
-            # Non-leaf nodes use the numbered children descriptions as content
-            content = non_leaf_contents.get(node.node_id, node.content) if not node.is_leaf else node.content
+        # Persist to DB — reversed so parents come before children (FK constraint)
+        for node in reversed(all_nodes):
             self._db.insert_node(
                 node_id=node.node_id,
                 doc_id=node.doc_id,
-                content=content,
+                content=node.display_content,
                 token_count=node.token_count,
                 is_leaf=node.is_leaf,
                 is_root=node.is_root,
-                description=all_descriptions.get(node.node_id, ""),
-                embedding=ndarray_to_blob(all_embeddings[node.node_id]),
+                description=descriptions.get(node.node_id, ""),
+                embedding=ndarray_to_blob(embeddings[node.node_id]),
                 parent_id=node.parent_id,
                 child_order=node.child_order,
                 heading_level=node.heading_level,
@@ -143,17 +84,88 @@ class IngestPipeline:
 
         # Add to FAISS
         faiss_items = [
-            (node.node_id, all_embeddings[node.node_id])
-            for node in chunk_nodes
-            if node.node_id in all_embeddings
+            (node.node_id, embeddings[node.node_id])
+            for node in all_nodes
+            if node.node_id in embeddings
         ]
         self._index.add_batch(faiss_items)
         # Index is marked dirty; periodic save_if_dirty() or shutdown will persist
 
-        return [n.node_id for n in chunk_nodes]
+        return [n.node_id for n in all_nodes]
+
+    async def _internal_ingest_text(
+        self,
+        doc_id: str,
+        display_text: str,
+        text: str,
+        unsplitted_immediate_children: list[ChunkNode],
+        nodes: list[ChunkNode],
+        embeddings: dict[str, np.ndarray],
+        descriptions: dict[str, str],
+        is_leaf: bool = False,
+    ) -> ChunkNode:
+
+        # Chunk into children
+        if is_leaf:
+            children_nodes = self._chunker.chunk_document(doc_id, text, is_leaf)
+            logger.info("Chunked doc %s into %d nodes:", doc_id, len(children_nodes))
+        else:
+            children_nodes = self._chunker.chunk_summaries(doc_id, display_text, text, unsplitted_immediate_children)
+            logger.info("Chunked summary of %s into %d nodes:", doc_id, len(children_nodes))
+
+            # Link children
+            for child in children_nodes:
+                for i, cc in enumerate(child.children):
+                    cc.parent_id = child.node_id
+                    cc.child_order = i
+
+        # Embed children — single batch request
+        try:
+            vecs = await self._embed.embed_batch([n.content for n in children_nodes])
+            for node, vec in zip(children_nodes, vecs):
+                embeddings[node.node_id] = vec
+        except Exception as e:
+            logger.warning("Batch embedding failed, falling back to individual: %s", e)
+            for node in children_nodes:
+                try:
+                    vec = await self._embed.embed(node.content)
+                    embeddings[node.node_id] = vec
+                except Exception as e2:
+                    logger.warning("Embedding failed for node %s: %s", node.node_id, e2)
+                    embeddings[node.node_id] = np.zeros(self._cfg.embedding.embed_dim, dtype=np.float32)
+
+        # Describe children
+        for node in children_nodes:
+            try:
+                desc = await self._embed.describe(node.content)
+                descriptions[node.node_id] = ' '.join(desc.split()) # Remove any redundant line breaks / white spaces
+            except Exception as e:
+                logger.warning("Description failed for node %s: %s", node.node_id, e)
+                descriptions[node.node_id] = node.content[:200]
+            
+            logger.info("> %s" % descriptions[node.node_id])
+
+        # Append nodes
+        nodes.extend(children_nodes)
+
+        # Check if this is the root
+        if(len(children_nodes) <= 1):
+            return children_nodes[0]
+        
+        # Else, go recursion
+        return await self._internal_ingest_text(
+            doc_id = doc_id,
+            display_text = "\n".join(f"[{n.node_id[:8]}] {i+1}. {descriptions[n.node_id]}" for i, n in enumerate(children_nodes)),
+            text = "\n".join(f"{i+1}. {descriptions[n.node_id]}" for i, n in enumerate(children_nodes)),
+            unsplitted_immediate_children = children_nodes,
+            nodes = nodes,
+            embeddings = embeddings,
+            descriptions = descriptions,
+            is_leaf = False
+        )
 
     async def ingest_file(self, file_path: str | Path) -> list[str]:
-        """Ingest a markdown file from disk."""
+        """ingest a markdown file from disk."""
         fp = Path(file_path)
         if not fp.exists():
             raise FileNotFoundError(fp)
@@ -165,15 +177,15 @@ class IngestPipeline:
         return await self.ingest_text(text, doc_id, str(fp), mtime, content_hash)
 
     async def delete_document(self, doc_id: str) -> None:
-        """Remove all nodes (and edges) for a document."""
+        """remove all nodes (and edges) for a document."""
         node_ids = self._db.delete_nodes_by_doc(doc_id)
         if node_ids:
             self._index.remove(node_ids)
-            # Purge stale edges from in-memory cache
+            # purge stale edges from in-memory cache
             if self._edge_cache:
                 for nid in node_ids:
                     self._edge_cache.remove_node(nid)
-            logger.info("Removed %d nodes for doc %s", len(node_ids), doc_id)
+            logger.info("removed %d nodes for doc %s", len(node_ids), doc_id)
         self._db.delete_document(doc_id)
         self._db.commit()
 
@@ -189,10 +201,10 @@ class IngestPipeline:
             return True
         if not fp.exists():
             return False
-        # Fast path: mtime unchanged means no change
+        # fast path: mtime unchanged means no change
         if fp.stat().st_mtime <= doc["file_mtime"]:
             return False
-        # Mtime changed — check content hash to avoid re-embedding on touch
+        # mtime changed — check content hash to avoid re-embedding on touch
         text = fp.read_text(encoding="utf-8", errors="replace")
         content_hash = hashlib.sha256(text.encode()).hexdigest()
         stored_hash = doc.get("content_hash", "")
