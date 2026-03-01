@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import uuid
 from pathlib import Path
 
@@ -15,6 +16,9 @@ from .edge_cache import EdgeCache
 from .embedding import EmbeddingClient, VectorIndex
 
 logger = logging.getLogger(__name__)
+
+# Matches [[name]], [[name|alias]], [[name#heading]], [[name#heading|alias]]
+_OBSIDIAN_REF_RE = re.compile(r"\[\[([^\]|#]+?)(?:#([^\]|]+?))?(?:\|([^\]]+?))?\]\]")
 
 
 def _doc_id_from_path(file_path: str) -> str:
@@ -64,6 +68,20 @@ class IngestPipeline:
         )
         root.is_root = True
 
+        # Collect references from leaf nodes (in memory)
+        node_refs = self._collect_references(all_nodes)
+
+        # Resolve references against already-ingested docs
+        unique_refs: set[tuple[str, str]] = set()
+        for refs in node_refs.values():
+            unique_refs.update(refs)
+        resolved = self._resolve_unique_refs(unique_refs) if unique_refs else {}
+
+        # Update display_content for leaf nodes with resolved references
+        if resolved:
+            self._update_display_content_with_refs(all_nodes, resolved)
+            logger.info("Resolved %d references in doc %s", len(resolved), doc_id)
+
         # Persist to DB — reversed so parents come before children (FK constraint)
         for node in reversed(all_nodes):
             self._db.insert_node(
@@ -80,6 +98,12 @@ class IngestPipeline:
             )
 
         self._db.commit()
+
+        # Now that nodes exist in DB, store raw references and create node_links
+        if node_refs:
+            self._persist_raw_references(node_refs)
+            self._create_node_links(node_refs, resolved)
+            self._db.commit()
 
         # Add to vector index
         vector_items = [
@@ -190,6 +214,203 @@ class IngestPipeline:
     async def delete_file(self, file_path: str | Path) -> None:
         doc_id = _doc_id_from_path(str(file_path))
         await self.delete_document(doc_id)
+
+    # ── Reference parsing & resolution ────────────────────────────────────
+
+    @staticmethod
+    def _parse_references(text: str) -> list[tuple[str, str]]:
+        """Extract (ref_name, ref_heading) pairs from text."""
+        refs: list[tuple[str, str]] = []
+        for m in _OBSIDIAN_REF_RE.finditer(text):
+            ref_name = m.group(1).strip()
+            ref_heading = (m.group(2) or "").strip()
+            refs.append((ref_name, ref_heading))
+        return refs
+
+    @staticmethod
+    def _collect_references(all_nodes: list[ChunkNode]) -> dict[str, set[tuple[str, str]]]:
+        """Collect references from leaf nodes and propagate to ancestors.
+
+        Returns {node_id: {(ref_name, ref_heading), ...}} for all containing nodes.
+        """
+        node_refs: dict[str, set[tuple[str, str]]] = {}
+        for node in all_nodes:
+            if node.is_leaf:
+                refs = IngestPipeline._parse_references(node.content)
+                if refs:
+                    node_refs[node.node_id] = set(refs)
+
+        # Build parent->children map
+        children_map: dict[str, list[str]] = {}
+        for node in all_nodes:
+            if node.parent_id:
+                children_map.setdefault(node.parent_id, []).append(node.node_id)
+
+        # Propagate bottom-up (all_nodes is leaf-first, parents later)
+        for node in reversed(all_nodes):
+            child_ids = children_map.get(node.node_id, [])
+            for cid in child_ids:
+                if cid in node_refs:
+                    node_refs.setdefault(node.node_id, set()).update(node_refs[cid])
+
+        return node_refs
+
+    def _persist_raw_references(self, node_refs: dict[str, set[tuple[str, str]]]) -> None:
+        """Store collected references into DB (nodes must already be persisted)."""
+        for node_id, refs in node_refs.items():
+            for ref_name, ref_heading in refs:
+                self._db.insert_raw_reference(node_id, ref_name, ref_heading)
+
+    def _update_display_content_with_refs(
+        self,
+        all_nodes: list[ChunkNode],
+        resolved: dict[tuple[str, str], tuple[str, str]],
+    ) -> None:
+        """Update display_content for leaf nodes with resolved node_id references.
+
+        resolved: {(ref_name, ref_heading): (target_node_id, target_name)}
+        """
+        for node in all_nodes:
+            if not node.is_leaf:
+                continue
+            new_display = node.display_content
+            for m in _OBSIDIAN_REF_RE.finditer(node.content):
+                ref_name = m.group(1).strip()
+                ref_heading = (m.group(2) or "").strip()
+                key = (ref_name, ref_heading)
+                if key in resolved:
+                    target_nid, _ = resolved[key]
+                    short_id = target_nid[:8]
+                    # Build replacement: insert node_id before alias or at end
+                    original = m.group(0)
+                    if ref_heading and m.group(3):
+                        replacement = f"[[{ref_name}#{ref_heading} ({short_id})|{m.group(3)}]]"
+                    elif ref_heading:
+                        replacement = f"[[{ref_name}#{ref_heading} ({short_id})]]"
+                    elif m.group(3):
+                        replacement = f"[[{ref_name} ({short_id})|{m.group(3)}]]"
+                    else:
+                        replacement = f"[[{ref_name} ({short_id})]]"
+                    new_display = new_display.replace(original, replacement, 1)
+            node.display_content = new_display
+
+    def _resolve_unique_refs(
+        self, unique_refs: set[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[str, str]]:
+        """Resolve a set of (ref_name, ref_heading) to (target_node_id, target_name)."""
+        resolved: dict[tuple[str, str], tuple[str, str]] = {}
+        for ref_name, ref_heading in unique_refs:
+            filename = f"{ref_name}.md"
+            target_doc = self._db.find_doc_by_filename(filename)
+            if not target_doc:
+                continue
+
+            if ref_heading:
+                target_node = self._db.find_node_by_heading_in_doc(
+                    target_doc["doc_id"], ref_heading
+                )
+                if target_node:
+                    resolved[(ref_name, ref_heading)] = (target_node["node_id"], ref_name)
+                    continue
+
+            root = self._db.get_root_node_for_doc(target_doc["doc_id"])
+            if root:
+                resolved[(ref_name, ref_heading)] = (root["node_id"], ref_name)
+        return resolved
+
+    def _create_node_links(
+        self,
+        node_refs: dict[str, set[tuple[str, str]]],
+        resolved: dict[tuple[str, str], tuple[str, str]],
+    ) -> None:
+        """Create node_links in DB and edge_cache for resolved references."""
+        for nid, refs in node_refs.items():
+            for ref_name, ref_heading in refs:
+                key = (ref_name, ref_heading)
+                if key in resolved:
+                    target_nid, _ = resolved[key]
+                    self._db.insert_node_link(nid, target_nid)
+                    if self._edge_cache:
+                        self._edge_cache.add_link(nid, target_nid)
+
+    def resolve_references_for_doc(self, doc_id: str) -> dict[tuple[str, str], tuple[str, str]]:
+        """Resolve raw references for a document already persisted in DB.
+
+        Returns the resolved mapping: {(ref_name, ref_heading): (target_node_id, target_name)}.
+        Also creates node_links in DB and updates edge_cache.
+        """
+        doc_nodes = self._db.get_nodes_by_doc(doc_id)
+        node_ids = [n["node_id"] for n in doc_nodes]
+
+        # Clean old links for these nodes
+        self._db.delete_node_links_for_nodes(node_ids)
+        if self._edge_cache:
+            for nid in node_ids:
+                self._edge_cache.remove_links_for_node(nid)
+
+        # Get all raw references for this doc's nodes
+        refs_by_node: dict[str, set[tuple[str, str]]] = {}
+        for nid in node_ids:
+            db_refs = self._db.get_raw_references_by_node(nid)
+            if db_refs:
+                refs_by_node[nid] = {(r["ref_name"], r["ref_heading"]) for r in db_refs}
+
+        if not refs_by_node:
+            return {}
+
+        # Collect unique refs and resolve
+        unique_refs: set[tuple[str, str]] = set()
+        for refs in refs_by_node.values():
+            unique_refs.update(refs)
+
+        resolved = self._resolve_unique_refs(unique_refs)
+
+        # Create node_links
+        self._create_node_links(refs_by_node, resolved)
+        self._db.commit()
+
+        # Update display_content in DB for leaf nodes
+        if resolved:
+            for node in doc_nodes:
+                if not node["is_leaf"]:
+                    continue
+                content = node["content"]
+                new_content = content
+                for m in _OBSIDIAN_REF_RE.finditer(content):
+                    ref_name = m.group(1).strip()
+                    ref_heading = (m.group(2) or "").strip()
+                    key = (ref_name, ref_heading)
+                    if key in resolved:
+                        target_nid, _ = resolved[key]
+                        short_id = target_nid[:8]
+                        original = m.group(0)
+                        if ref_heading and m.group(3):
+                            replacement = f"[[{ref_name}#{ref_heading} ({short_id})|{m.group(3)}]]"
+                        elif ref_heading:
+                            replacement = f"[[{ref_name}#{ref_heading} ({short_id})]]"
+                        elif m.group(3):
+                            replacement = f"[[{ref_name} ({short_id})|{m.group(3)}]]"
+                        else:
+                            replacement = f"[[{ref_name} ({short_id})]]"
+                        new_content = new_content.replace(original, replacement, 1)
+                if new_content != content:
+                    self._db.conn.execute(
+                        "UPDATE nodes SET content = ? WHERE node_id = ?",
+                        (new_content, node["node_id"]),
+                    )
+            self._db.commit()
+
+        return resolved
+
+    def resolve_all_references(self) -> None:
+        """Resolve all raw references across all documents."""
+        docs = self._db.list_documents()
+        total_resolved = 0
+        for doc in docs:
+            resolved = self.resolve_references_for_doc(doc["doc_id"])
+            total_resolved += len(resolved)
+        if total_resolved:
+            logger.info("Resolved %d unique references across %d documents", total_resolved, len(docs))
 
     def file_needs_reingestion(self, file_path: str | Path) -> bool:
         fp = Path(file_path)

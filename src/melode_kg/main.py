@@ -80,6 +80,12 @@ async def _async_main(cfg_path: str = "config.yaml") -> None:
 
     # Startup scan before starting live watcher
     await watcher.startup_scan()
+
+    # Resolve all [[references]] across documents after initial scan
+    pipeline.resolve_all_references()
+    edge_cache.load_links_from_db()
+    logger.info("Obsidian reference links loaded")
+
     watcher.start(loop)
 
     # ── 8. Retrieval engine ───────────────────────────────────────────────────

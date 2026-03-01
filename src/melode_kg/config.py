@@ -40,6 +40,14 @@ class TrainerConfig(BaseModel):
     train_interval_sec: float = 60.0
 
 
+class WeightConfig(BaseModel):
+    weight_trainable: float = 0.5
+    weight_link: float = 0.5
+    weight_cutoff_high: float = 1.0
+    score_cutoff: float = 0.5
+    related_top_k: int = 20
+
+
 class RetrievalConfig(BaseModel):
     vector_candidates: int = 100
     default_k: int = 10
@@ -61,6 +69,7 @@ class AppConfig(BaseModel):
     weight_model: WeightModelConfig = Field(default_factory=WeightModelConfig)
     edge_cache: EdgeCacheConfig = Field(default_factory=EdgeCacheConfig)
     trainer: TrainerConfig = Field(default_factory=TrainerConfig)
+    weight: WeightConfig = Field(default_factory=WeightConfig)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     watcher: WatcherConfig = Field(default_factory=WatcherConfig)
 

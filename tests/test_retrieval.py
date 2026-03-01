@@ -38,6 +38,9 @@ def mock_embed():
 def mock_edge_cache():
     cache = MagicMock()
     cache.get_neighbors.return_value = []
+    cache.get_link_neighbors.return_value = set()
+    cache.get.return_value = 0.0
+    cache.has_link.return_value = False
     return cache
 
 
@@ -106,12 +109,11 @@ class TestGetNodeDetail:
         mock_db.get_sibling_count.return_value = 1
         mock_db.get_children.return_value = []
         mock_db.get_nodes_batch.return_value = {}
-        mock_edge_cache.get_neighbors.return_value = []
 
         result = await engine.get_node_detail("n1")
         assert result["node_id"] == "n1"
         assert result["content"] == "hello world"
-        assert "neighbors" in result
+        assert "related" in result
         assert "children" in result
 
     @pytest.mark.asyncio
@@ -137,8 +139,84 @@ class TestGetNodeDetail:
         mock_db.get_sibling_count.return_value = 1
         mock_db.get_children.return_value = []
         mock_db.get_nodes_batch.return_value = {}
-        mock_edge_cache.get_neighbors.return_value = []
 
         await engine.get_node_detail("n1", session_id="sess1")
         mock_db.log_access.assert_called_once_with("sess1", "n1")
         mock_db.touch_node.assert_called_once_with("n1")
+
+
+class TestRelatedNodes:
+    """Tests for multi-hop related node scoring."""
+
+    def _make_engine_with_real_cache(self, cfg):
+        """Create an engine with a real EdgeCache for testing multi-hop scoring."""
+        from src.melode_kg.edge_cache import EdgeCache
+        db = MagicMock()
+        db.get_all_edges.return_value = []
+        db.get_all_node_links.return_value = []
+        cache = EdgeCache(db, flush_interval=9999)
+        cache.load_from_db()
+        cache.load_links_from_db()
+        mock_index = MagicMock()
+        mock_embed = AsyncMock()
+        mock_db = MagicMock()
+        return RetrievalEngine(cfg, mock_db, mock_index, mock_embed, cache), cache
+
+    def test_no_neighbors_returns_empty(self, cfg):
+        engine, cache = self._make_engine_with_real_cache(cfg)
+        result = engine.get_related_nodes("node_a")
+        assert result == []
+
+    def test_single_hop_link(self, cfg):
+        engine, cache = self._make_engine_with_real_cache(cfg)
+        # Create a structural link: A -> B
+        cache.add_link("node_a", "node_b")
+        result = engine.get_related_nodes("node_a")
+        assert len(result) == 1
+        assert result[0][0] == "node_b"
+        # Score = 1.0 * min(1.0, 0.5*0.0 + 0.5*1.0) = 0.5
+        assert abs(result[0][1] - 0.5) < 1e-6
+
+    def test_multi_hop_via_links(self, cfg):
+        engine, cache = self._make_engine_with_real_cache(cfg)
+        # Chain: A --link--> B --link--> C
+        cache.add_link("node_a", "node_b")
+        cache.add_link("node_b", "node_c")
+        result = engine.get_related_nodes("node_a")
+        result_map = {nid: score for nid, score in result}
+        assert "node_b" in result_map
+        # B: score = 0.5
+        assert abs(result_map["node_b"] - 0.5) < 1e-6
+        # C: score = 0.5 * 0.5 = 0.25, which is < cutoff 0.5 → excluded
+        assert "node_c" not in result_map
+
+    def test_combined_weight(self, cfg):
+        engine, cache = self._make_engine_with_real_cache(cfg)
+        # Both trained weight and link for A -> B
+        cache.set("node_a", "node_b", 0.8)
+        cache.add_link("node_a", "node_b")
+        result = engine.get_related_nodes("node_a")
+        assert len(result) == 1
+        # w = min(1.0, 0.5*0.8 + 0.5*1.0) = min(1.0, 0.9) = 0.9
+        assert abs(result[0][1] - 0.9) < 1e-6
+
+    def test_per_edge_cutoff(self, cfg):
+        engine, cache = self._make_engine_with_real_cache(cfg)
+        # Trained edge with low weight, no link
+        cache.set("node_a", "node_b", 0.3)
+        result = engine.get_related_nodes("node_a")
+        # w = min(1.0, 0.5*0.3 + 0.5*0.0) = 0.15 < 0.5 cutoff
+        assert result == []
+
+    def test_best_path_wins(self, cfg):
+        engine, cache = self._make_engine_with_real_cache(cfg)
+        # A --link--> B (score 0.5)
+        # A --link--> C --link--> B (score 0.5 * 0.5 = 0.25)
+        # Best path to B is direct
+        cache.add_link("node_a", "node_b")
+        cache.add_link("node_a", "node_c")
+        cache.add_link("node_c", "node_b")
+        result = engine.get_related_nodes("node_a")
+        result_map = {nid: score for nid, score in result}
+        assert "node_b" in result_map
+        assert abs(result_map["node_b"] - 0.5) < 1e-6

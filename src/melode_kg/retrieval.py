@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 import time
@@ -130,6 +131,71 @@ class RetrievalEngine:
 
         return ads
 
+    def get_related_nodes(self, node_id: str) -> list[tuple[str, float]]:
+        """Compute multi-hop related nodes using Dijkstra max-product BFS.
+
+        Score(target) = max over all paths of product of edge weights.
+        w(A,B) = min(CUTOFF_HIGH, TRAINABLE * f(A,B) + LINK * link(A,B))
+        """
+        wcfg = self._cfg.weight
+        cutoff = wcfg.score_cutoff
+        top_k = wcfg.related_top_k
+
+        best_score: dict[str, float] = {node_id: 1.0}
+        # Max-heap via negation
+        heap: list[tuple[float, str]] = [(-1.0, node_id)]
+        visited: set[str] = set()
+
+        while heap:
+            neg_score, nid = heapq.heappop(heap)
+            score = -neg_score
+
+            if nid in visited:
+                continue
+            visited.add(nid)
+
+            if score < cutoff:
+                continue
+
+            # Gather all neighbors: trained edges + structural links
+            trained_neighbors = self._edge_cache.get_neighbors(nid, top_k=50)
+            link_neighbors = self._edge_cache.get_link_neighbors(nid)
+
+            all_neighbor_ids: set[str] = set()
+            for n_id, _ in trained_neighbors:
+                all_neighbor_ids.add(n_id)
+            all_neighbor_ids.update(link_neighbors)
+
+            for neighbor_id in all_neighbor_ids:
+                if neighbor_id in visited:
+                    continue
+
+                # Combined weight
+                f_ab = self._edge_cache.get(nid, neighbor_id)
+                link_ab = 1.0 if self._edge_cache.has_link(nid, neighbor_id) else 0.0
+                w = min(
+                    wcfg.weight_cutoff_high,
+                    wcfg.weight_trainable * f_ab + wcfg.weight_link * link_ab,
+                )
+
+                if w < cutoff:
+                    continue  # Per-edge cutoff
+
+                new_score = score * w
+                if new_score < cutoff:
+                    continue  # Path score cutoff
+
+                if new_score > best_score.get(neighbor_id, 0.0):
+                    best_score[neighbor_id] = new_score
+                    heapq.heappush(heap, (-new_score, neighbor_id))
+
+        # Remove start node from results
+        best_score.pop(node_id, None)
+
+        # Sort by score descending and take top_k
+        related = sorted(best_score.items(), key=lambda x: -x[1])
+        return related[:top_k]
+
     async def get_node_detail(
         self,
         node_id: str,
@@ -140,14 +206,16 @@ class RetrievalEngine:
         if not node:
             return {"error": f"Node {node_id} not found"}
 
+        # Resolve full node_id from prefix lookup
+        full_node_id = node["node_id"]
+
         # Log access only on explicit view
-        self._db.log_access(session_id, node_id)
-        self._db.touch_node(node_id)
+        self._db.log_access(session_id, full_node_id)
+        self._db.touch_node(full_node_id)
 
         # Content (optionally truncated)
         content = node["content"]
         if max_content_tokens and node.get("token_count", 0) > max_content_tokens:
-            # Rough truncation: ~4 chars per token
             char_limit = max_content_tokens * 4
             content = content[:char_limit] + "\n...[truncated]"
 
@@ -160,27 +228,37 @@ class RetrievalEngine:
             source = "note"
 
         # Breadcrumb
-        breadcrumb = self._db.get_breadcrumb(node_id)
+        breadcrumb = self._db.get_breadcrumb(full_node_id)
 
-        # Get neighbor advertisements — batch fetch
-        neighbors = self._edge_cache.get_neighbors(node_id, top_k=self._rcfg.default_k)
-        neighbor_nodes = self._db.get_nodes_batch([n_id for n_id, _ in neighbors])
-        neighbor_list = []
-        for n_id, weight in neighbors:
-            n_node = neighbor_nodes.get(n_id)
-            if n_node:
-                desc = n_node.get("description") or n_node["content"][:200]
-                if len(desc) > 100:
-                    desc = desc[:97] + "..."
-                neighbor_list.append({
-                    "node_id": n_id,
+        # Get related nodes via multi-hop scoring
+        related_raw = self.get_related_nodes(full_node_id)
+        related_node_ids = [r_id for r_id, _ in related_raw]
+        related_nodes_map = self._db.get_nodes_batch(related_node_ids)
+        related_list = []
+        for r_id, r_score in related_raw:
+            r_node = related_nodes_map.get(r_id)
+            if r_node:
+                desc = r_node.get("description") or r_node["content"][:200]
+                if len(desc) > 150:
+                    desc = desc[:147] + "..."
+                # Get source file name for this related node
+                r_source = ""
+                r_doc = self._db.get_document(r_node["doc_id"])
+                if r_doc and r_doc["file_path"]:
+                    r_source = Path(r_doc["file_path"]).name
+                elif r_doc:
+                    r_source = "note"
+                related_list.append({
+                    "node_id": r_id,
                     "description": desc,
-                    "score": round(weight, 4),
-                    "type": _node_type(n_node),
+                    "score": round(r_score, 4),
+                    "type": _node_type(r_node),
+                    "token_count": r_node.get("token_count", 0),
+                    "source": r_source,
                 })
 
         # Get children advertisements
-        children = self._db.get_children(node_id)
+        children = self._db.get_children(full_node_id)
         children_list = []
         for child in children:
             desc = child.get("description") or child["content"][:200]
@@ -193,7 +271,7 @@ class RetrievalEngine:
             })
 
         return {
-            "node_id": node_id,
+            "node_id": full_node_id,
             "type": _node_type(node),
             "content": content,
             "description": node.get("description", ""),
@@ -201,9 +279,9 @@ class RetrievalEngine:
             "source": source,
             "breadcrumb": breadcrumb,
             "parent_id": node.get("parent_id"),
-            "child_count": self._db.get_child_count(node_id),
-            "sibling_count": self._db.get_sibling_count(node_id),
-            "neighbors": neighbor_list,
+            "child_count": self._db.get_child_count(full_node_id),
+            "sibling_count": self._db.get_sibling_count(full_node_id),
+            "related": related_list,
             "children": children_list,
         }
 

@@ -25,6 +25,8 @@ class EdgeCache:
         self._cache: dict[tuple[str, str], float] = {}
         self._adj: dict[str, dict[str, float]] = {}  # node_id -> {neighbor_id: weight}
         self._dirty: set[tuple[str, str]] = set()
+        # Structural link adjacency (from Obsidian [[references]])
+        self._links: dict[str, set[str]] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._flush_loop, daemon=True)
@@ -85,7 +87,7 @@ class EdgeCache:
             return list(adj.keys()) if adj else []
 
     def remove_node(self, node_id: str) -> None:
-        """Remove all edges involving node_id from the in-memory cache."""
+        """Remove all edges and links involving node_id from the in-memory cache."""
         with self._lock:
             # Get all neighbors from adjacency index
             neighbor_ids = list(self._adj.pop(node_id, {}).keys())
@@ -100,6 +102,49 @@ class EdgeCache:
                 key = self._key(node_id, nid)
                 self._cache.pop(key, None)
                 self._dirty.discard(key)
+            # Also remove structural links
+            link_neighbors = self._links.pop(node_id, set())
+            for nid in link_neighbors:
+                s = self._links.get(nid)
+                if s:
+                    s.discard(node_id)
+                    if not s:
+                        del self._links[nid]
+
+    # ── Structural links (Obsidian [[references]]) ─────────────────────────
+
+    def load_links_from_db(self) -> None:
+        links = self._db.get_all_node_links()
+        with self._lock:
+            self._links.clear()
+            for link in links:
+                s, t = link["source_id"], link["target_id"]
+                self._links.setdefault(s, set()).add(t)
+                self._links.setdefault(t, set()).add(s)
+        logger.info("Loaded %d structural links from DB into cache", len(links))
+
+    def add_link(self, a: str, b: str) -> None:
+        with self._lock:
+            self._links.setdefault(a, set()).add(b)
+            self._links.setdefault(b, set()).add(a)
+
+    def has_link(self, a: str, b: str) -> bool:
+        with self._lock:
+            return b in self._links.get(a, set())
+
+    def get_link_neighbors(self, node_id: str) -> set[str]:
+        with self._lock:
+            return set(self._links.get(node_id, set()))
+
+    def remove_links_for_node(self, node_id: str) -> None:
+        with self._lock:
+            neighbor_ids = self._links.pop(node_id, set())
+            for nid in neighbor_ids:
+                s = self._links.get(nid)
+                if s:
+                    s.discard(node_id)
+                    if not s:
+                        del self._links[nid]
 
     def flush_to_db(self) -> None:
         import sqlite3

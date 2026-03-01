@@ -45,11 +45,27 @@ CREATE TABLE IF NOT EXISTS access_log (
     accessed_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS raw_references (
+    node_id     TEXT NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+    ref_name    TEXT NOT NULL,
+    ref_heading TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (node_id, ref_name, ref_heading)
+);
+
+CREATE TABLE IF NOT EXISTS node_links (
+    source_id TEXT NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES nodes(node_id) ON DELETE CASCADE,
+    PRIMARY KEY (source_id, target_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_nodes_doc ON nodes(doc_id);
 CREATE INDEX IF NOT EXISTS idx_nodes_parent ON nodes(parent_id);
 CREATE INDEX IF NOT EXISTS idx_access_log_session ON access_log(session_id, accessed_at);
 CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
 CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
+CREATE INDEX IF NOT EXISTS idx_raw_references_ref ON raw_references(ref_name);
+CREATE INDEX IF NOT EXISTS idx_node_links_source ON node_links(source_id);
+CREATE INDEX IF NOT EXISTS idx_node_links_target ON node_links(target_id);
 """
 
 
@@ -349,6 +365,110 @@ class Database:
     def get_max_access_id(self) -> int:
         row = self.conn.execute("SELECT MAX(id) FROM access_log").fetchone()
         return row[0] or 0
+
+    # ── Raw References ──────────────────────────────────────────────────────
+
+    def insert_raw_reference(self, node_id: str, ref_name: str, ref_heading: str = "") -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO raw_references (node_id, ref_name, ref_heading) VALUES (?, ?, ?)",
+            (node_id, ref_name, ref_heading),
+        )
+
+    def get_raw_references_by_node(self, node_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM raw_references WHERE node_id = ?", (node_id,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_raw_references_by_target(self, ref_name: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT * FROM raw_references WHERE ref_name = ?", (ref_name,)
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_all_raw_references(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM raw_references").fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_raw_references_by_nodes(self, node_ids: list[str]) -> None:
+        if not node_ids:
+            return
+        placeholders = ",".join("?" * len(node_ids))
+        self.conn.execute(
+            f"DELETE FROM raw_references WHERE node_id IN ({placeholders})",
+            node_ids,
+        )
+
+    # ── Node Links ───────────────────────────────────────────────────────────
+
+    def insert_node_link(self, source_id: str, target_id: str) -> None:
+        # Store canonical order for consistency
+        a, b = min(source_id, target_id), max(source_id, target_id)
+        self.conn.execute(
+            "INSERT OR IGNORE INTO node_links (source_id, target_id) VALUES (?, ?)",
+            (a, b),
+        )
+
+    def get_all_node_links(self) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT source_id, target_id FROM node_links").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_node_links_for_node(self, node_id: str) -> list[str]:
+        rows = self.conn.execute(
+            "SELECT source_id, target_id FROM node_links WHERE source_id = ? OR target_id = ?",
+            (node_id, node_id),
+        ).fetchall()
+        result = []
+        for r in rows:
+            other = r["target_id"] if r["source_id"] == node_id else r["source_id"]
+            result.append(other)
+        return result
+
+    def delete_node_links_for_nodes(self, node_ids: list[str]) -> None:
+        if not node_ids:
+            return
+        placeholders = ",".join("?" * len(node_ids))
+        self.conn.execute(
+            f"DELETE FROM node_links WHERE source_id IN ({placeholders}) OR target_id IN ({placeholders})",
+            node_ids + node_ids,
+        )
+
+    # ── Document / Node helpers for reference resolution ─────────────────────
+
+    def find_doc_by_filename(self, filename: str) -> dict[str, Any] | None:
+        """Find a document whose file_path ends with the given filename."""
+        row = self.conn.execute(
+            "SELECT * FROM documents WHERE file_path LIKE ?",
+            (f"%/{filename}",),
+        ).fetchone()
+        if row:
+            return dict(row)
+        # Also try exact match (for root-level files)
+        row = self.conn.execute(
+            "SELECT * FROM documents WHERE file_path = ?",
+            (filename,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_root_node_for_doc(self, doc_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT * FROM nodes WHERE doc_id = ? AND is_root = 1 LIMIT 1",
+            (doc_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def find_node_by_heading_in_doc(self, doc_id: str, heading: str) -> dict[str, Any] | None:
+        """Find a node in a document whose description best matches a heading."""
+        heading_lower = heading.lower().strip()
+        rows = self.conn.execute(
+            "SELECT * FROM nodes WHERE doc_id = ? AND description IS NOT NULL",
+            (doc_id,),
+        ).fetchall()
+        for r in rows:
+            desc = (r["description"] or "").lower().strip()
+            if heading_lower in desc or desc in heading_lower:
+                return dict(r)
+        return None
 
     def commit(self) -> None:
         self.conn.commit()

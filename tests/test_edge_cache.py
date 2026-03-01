@@ -78,6 +78,58 @@ def test_adjacency_index_update_weight(cache):
     assert neighbors[0] == ("b", 0.9)
 
 
+def test_add_link_and_has_link(cache):
+    """Structural links are symmetric."""
+    cache.add_link("a", "b")
+    assert cache.has_link("a", "b")
+    assert cache.has_link("b", "a")
+    assert not cache.has_link("a", "c")
+
+
+def test_get_link_neighbors(cache):
+    cache.add_link("a", "b")
+    cache.add_link("a", "c")
+    neighbors = cache.get_link_neighbors("a")
+    assert neighbors == {"b", "c"}
+    assert cache.get_link_neighbors("d") == set()
+
+
+def test_remove_links_for_node(cache):
+    cache.add_link("a", "b")
+    cache.add_link("a", "c")
+    cache.add_link("b", "c")
+    cache.remove_links_for_node("a")
+    assert not cache.has_link("a", "b")
+    assert not cache.has_link("a", "c")
+    # b-c link should still exist
+    assert cache.has_link("b", "c")
+
+
+def test_remove_node_clears_links(cache):
+    """remove_node should also clear structural links."""
+    cache.set("a", "b", 0.5)
+    cache.add_link("a", "b")
+    cache.remove_node("a")
+    assert cache.get("a", "b") == 0.0
+    assert not cache.has_link("a", "b")
+
+
+def test_load_links_from_db():
+    db = MagicMock()
+    db.get_all_edges.return_value = []
+    db.get_all_node_links.return_value = [
+        {"source_id": "x", "target_id": "y"},
+        {"source_id": "y", "target_id": "z"},
+    ]
+    c = EdgeCache(db, flush_interval=9999)
+    c.load_from_db()
+    c.load_links_from_db()
+    assert c.has_link("x", "y")
+    assert c.has_link("y", "x")
+    assert c.has_link("y", "z")
+    assert not c.has_link("x", "z")
+
+
 def test_adjacency_get_neighbors_performance(cache):
     """get_neighbors on 10k edges should be fast (O(degree) not O(n))."""
     # Insert 10k edges: node_0 -- node_i for i in 1..100, plus 9900 unrelated edges

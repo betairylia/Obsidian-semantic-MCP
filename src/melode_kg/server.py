@@ -88,11 +88,11 @@ async def view_node(
         "",
         d["content"],
     ]
-    if d.get("neighbors"):
+    if d.get("related"):
         lines.append("")
-        lines.append("Neighbors [node_id: description | type, score]:")
-        for n in d["neighbors"]:
-            lines.append(f"  {n['node_id'][:8]}: {n['description']} | {n['type']}, {n['score']}")
+        lines.append("Related [node_id: description | type, score, tokens, source]:")
+        for r in d["related"]:
+            lines.append(f"  {r['node_id'][:8]}: {r['description']} | {r['type']}, {r['score']}, {r.get('token_count', 0)}t, {r.get('source', '')}")
     if d.get("children"):
         lines.append("")
         lines.append("Children [node_id: description | type]:")
